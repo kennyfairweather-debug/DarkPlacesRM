@@ -29,6 +29,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "cl_video.h"
 #include "dpsoftrast.h"
 #include "random.h"
+#ifdef DP_SDL3
+#include "r_sdlgpu.h"
+#endif
 
 #ifdef WIN32
 // Enable NVIDIA High Performance Graphics while using Integrated Graphics.
@@ -1405,6 +1408,7 @@ void R_GLSL_Restart_f(void)
 		break;
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
+	case RENDERPATH_SDLGPU:
 		break;
 	}
 }
@@ -1495,6 +1499,11 @@ void R_SetupShader_Generic(rtexture_t *first, int texturemode, int rgbscale, qbo
 		R_Mesh_TexCombine(0, GL_MODULATE, GL_MODULATE, 1, 1);
 		R_Mesh_TexMatrix(0, NULL);
 		break;
+	case RENDERPATH_SDLGPU:
+#ifdef DP_SDL3
+		SDLGPU_SetupGeneric(first ? R_GetTexture(first) : 0, suppresstexalpha, 1.0f);
+#endif
+		break;
 	}
 }
 
@@ -1530,6 +1539,11 @@ void R_SetupShader_DepthOrShadow(qboolean notrippy, qboolean depthrgb, qboolean 
 		break;
 	case RENDERPATH_GL11:
 		R_Mesh_TexBind(0, 0);
+		break;
+	case RENDERPATH_SDLGPU:
+#ifdef DP_SDL3
+		SDLGPU_SetupDepth();
+#endif
 		break;
 	}
 }
@@ -2176,6 +2190,146 @@ void R_SetupShader_Surface(const vec3_t lightcolorbase, qboolean modellighting, 
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
 		break;
+	case RENDERPATH_SDLGPU:
+#ifdef DP_SDL3
+		{
+			sdlgpu_surface_params_t sp;
+			memset(&sp, 0, sizeof(sp));
+
+			RSurf_PrepareVerticesForBatch(BATCHNEED_ARRAY_VERTEX | BATCHNEED_ARRAY_NORMAL | (rsurface.modellightmapcolor4f ? BATCHNEED_ARRAY_VERTEXCOLOR : 0) | BATCHNEED_ARRAY_TEXCOORD | (rsurface.uselightmaptexture ? BATCHNEED_ARRAY_LIGHTMAP : 0) | BATCHNEED_ALLOWMULTIDRAW, texturenumsurfaces, texturesurfacelist);
+			R_Mesh_VertexPointer(3, GL_FLOAT, sizeof(float[3]), rsurface.batchvertex3f, rsurface.batchvertex3f_vertexbuffer, rsurface.batchvertex3f_bufferoffset);
+			R_Mesh_ColorPointer(4, GL_FLOAT, sizeof(float[4]), rsurface.batchlightmapcolor4f, rsurface.batchlightmapcolor4f_vertexbuffer, rsurface.batchlightmapcolor4f_bufferoffset);
+			R_Mesh_TexCoordPointer(0, 2, GL_FLOAT, sizeof(float[2]), rsurface.batchtexcoordtexture2f, rsurface.batchtexcoordtexture2f_vertexbuffer, rsurface.batchtexcoordtexture2f_bufferoffset);
+			R_Mesh_TexCoordPointer(1, 3, GL_FLOAT, sizeof(float[3]), NULL, NULL, 0);
+			R_Mesh_TexCoordPointer(2, 3, GL_FLOAT, sizeof(float[3]), NULL, NULL, 0);
+			R_Mesh_TexCoordPointer(3, 3, GL_FLOAT, sizeof(float[3]), rsurface.batchnormal3f, rsurface.batchnormal3f_vertexbuffer, rsurface.batchnormal3f_bufferoffset);
+			R_Mesh_TexCoordPointer(4, 2, GL_FLOAT, sizeof(float[2]), rsurface.batchtexcoordlightmap2f, rsurface.batchtexcoordlightmap2f_vertexbuffer, rsurface.batchtexcoordlightmap2f_bufferoffset);
+			R_Mesh_TexCoordPointer(5, 2, GL_FLOAT, sizeof(float[2]), NULL, NULL, 0);
+			R_Mesh_TexCoordPointer(6, 4, GL_UNSIGNED_BYTE, sizeof(unsigned char[4]), NULL, NULL, 0);
+			R_Mesh_TexCoordPointer(7, 4, GL_UNSIGNED_BYTE, sizeof(unsigned char[4]), NULL, NULL, 0);
+
+			if (mode == SHADERMODE_FLATCOLOR)
+			{
+				sp.light_dir_mode[3] = 2.0f;
+				sp.color_ambient[0] = colormod[0];
+				sp.color_ambient[1] = colormod[1];
+				sp.color_ambient[2] = colormod[2];
+			}
+			else if (mode == SHADERMODE_LIGHTDIRECTION)
+			{
+				sp.light_dir_mode[0] = rsurface.modellight_lightdir[0];
+				sp.light_dir_mode[1] = rsurface.modellight_lightdir[1];
+				sp.light_dir_mode[2] = rsurface.modellight_lightdir[2];
+				sp.light_dir_mode[3] = 1.0f;
+				sp.color_ambient[0] = (r_refdef.scene.ambient + rsurface.modellight_ambient[0] * r_refdef.lightmapintensity * r_refdef.scene.rtlightstylevalue[0]) * colormod[0];
+				sp.color_ambient[1] = (r_refdef.scene.ambient + rsurface.modellight_ambient[1] * r_refdef.lightmapintensity * r_refdef.scene.rtlightstylevalue[0]) * colormod[1];
+				sp.color_ambient[2] = (r_refdef.scene.ambient + rsurface.modellight_ambient[2] * r_refdef.lightmapintensity * r_refdef.scene.rtlightstylevalue[0]) * colormod[2];
+				sp.color_diffuse[0] = r_refdef.lightmapintensity * colormod[0];
+				sp.color_diffuse[1] = r_refdef.lightmapintensity * colormod[1];
+				sp.color_diffuse[2] = r_refdef.lightmapintensity * colormod[2];
+				sp.light_color[0] = rsurface.modellight_diffuse[0] * r_refdef.scene.rtlightstylevalue[0];
+				sp.light_color[1] = rsurface.modellight_diffuse[1] * r_refdef.scene.rtlightstylevalue[0];
+				sp.light_color[2] = rsurface.modellight_diffuse[2] * r_refdef.scene.rtlightstylevalue[0];
+			}
+			else if (mode == SHADERMODE_LIGHTSOURCE)
+			{
+				sp.light_dir_mode[3] = 4.0f;
+				sp.color_ambient[0] = colormod[0] * (ambientscale + diffusescale * 0.5f) * lightcolorbase[0];
+				sp.color_ambient[1] = colormod[1] * (ambientscale + diffusescale * 0.5f) * lightcolorbase[1];
+				sp.color_ambient[2] = colormod[2] * (ambientscale + diffusescale * 0.5f) * lightcolorbase[2];
+			}
+			else if (mode == SHADERMODE_VERTEXCOLOR || mode == SHADERMODE_LIGHTDIRECTIONMAP_FORCED_VERTEXCOLOR || !rsurface.uselightmaptexture)
+			{
+				if (rsurface.batchlightmapcolor4f)
+				{
+					sp.light_dir_mode[3] = 3.0f;
+					sp.color_ambient[0] = r_refdef.scene.ambient * colormod[0];
+					sp.color_ambient[1] = r_refdef.scene.ambient * colormod[1];
+					sp.color_ambient[2] = r_refdef.scene.ambient * colormod[2];
+					sp.color_diffuse[0] = rsurface.texture->lightmapcolor[0];
+					sp.color_diffuse[1] = rsurface.texture->lightmapcolor[1];
+					sp.color_diffuse[2] = rsurface.texture->lightmapcolor[2];
+				}
+				else
+				{
+					sp.light_dir_mode[3] = 2.0f;
+					sp.color_ambient[0] = rsurface.texture->lightmapcolor[0];
+					sp.color_ambient[1] = rsurface.texture->lightmapcolor[1];
+					sp.color_ambient[2] = rsurface.texture->lightmapcolor[2];
+				}
+			}
+			else
+			{
+				sp.light_dir_mode[3] = 0.0f;
+				sp.color_ambient[0] = r_refdef.scene.ambient * colormod[0];
+				sp.color_ambient[1] = r_refdef.scene.ambient * colormod[1];
+				sp.color_ambient[2] = r_refdef.scene.ambient * colormod[2];
+				sp.color_diffuse[0] = rsurface.texture->lightmapcolor[0];
+				sp.color_diffuse[1] = rsurface.texture->lightmapcolor[1];
+				sp.color_diffuse[2] = rsurface.texture->lightmapcolor[2];
+				sp.tex_lightmap = rsurface.lightmaptexture ? R_GetTexture(rsurface.lightmaptexture) : (r_texture_white ? R_GetTexture(r_texture_white) : 0);
+			}
+
+			sp.color_ambient[3] = rsurface.texture->lightmapcolor[3] * ((rsurface.texture->basematerialflags & MATERIALFLAG_WATERSHADER && r_fb.water.enabled) ? rsurface.texture->r_water_wateralpha : 1.0f);
+			sp.color_diffuse[3] = (permutation & SHADERPERMUTATION_ALPHAKILL) ? 0.5f : 0.0f;
+
+			if (rsurface.texture->basetexture)
+			{
+				sp.tex_color = R_GetTexture(rsurface.texture->basetexture);
+				sp.light_color[3] = 1.0f;
+			}
+			if ((permutation & SHADERPERMUTATION_GLOW) && rsurface.texture->glowtexture)
+			{
+				sp.color_glow[0] = rsurface.glowmod[0];
+				sp.color_glow[1] = rsurface.glowmod[1];
+				sp.color_glow[2] = rsurface.glowmod[2];
+				sp.color_glow[3] = 1.0f;
+				sp.tex_glow = R_GetTexture(rsurface.texture->glowtexture);
+			}
+			if ((permutation & SHADERPERMUTATION_COLORMAPPING) && rsurface.texture->pantstexture)
+			{
+				sp.color_pants[0] = rsurface.colormap_pantscolor[0];
+				sp.color_pants[1] = rsurface.colormap_pantscolor[1];
+				sp.color_pants[2] = rsurface.colormap_pantscolor[2];
+				sp.color_pants[3] = 1.0f;
+				sp.tex_pants = R_GetTexture(rsurface.texture->pantstexture);
+			}
+			if ((permutation & SHADERPERMUTATION_COLORMAPPING) && rsurface.texture->shirttexture)
+			{
+				sp.color_shirt[0] = rsurface.colormap_shirtcolor[0];
+				sp.color_shirt[1] = rsurface.colormap_shirtcolor[1];
+				sp.color_shirt[2] = rsurface.colormap_shirtcolor[2];
+				sp.color_shirt[3] = 1.0f;
+				sp.tex_shirt = R_GetTexture(rsurface.texture->shirttexture);
+			}
+			if (permutation & (SHADERPERMUTATION_FOGOUTSIDE | SHADERPERMUTATION_FOGINSIDE | SHADERPERMUTATION_FOGHEIGHTTEXTURE))
+			{
+				if (blendfuncflags & BLENDFUNC_ALLOWS_FOG_HACK0)
+				{
+					sp.fog_color[0] = 0.0f;
+					sp.fog_color[1] = 0.0f;
+					sp.fog_color[2] = 0.0f;
+				}
+				else
+				{
+					sp.fog_color[0] = r_refdef.fogcolor[0];
+					sp.fog_color[1] = r_refdef.fogcolor[1];
+					sp.fog_color[2] = r_refdef.fogcolor[2];
+				}
+				sp.fog_color[3] = 1.0f;
+				sp.fog_params[0] = rsurface.fograngerecip;
+				sp.fog_params[1] = 1.0f;
+			}
+			sp.eye_pos[0] = rsurface.localvieworigin[0];
+			sp.eye_pos[1] = rsurface.localvieworigin[1];
+			sp.eye_pos[2] = rsurface.localvieworigin[2];
+			sp.eye_pos[3] = 1.0f;
+			Matrix4x4_ToArrayFloatGL(&rsurface.texture->currenttexmatrix, sp.texmatrix);
+
+			SDLGPU_SetupSurface(&sp);
+		}
+#endif
+		break;
 	}
 }
 
@@ -2244,6 +2398,7 @@ void R_SetupShader_DeferredLight(const rtlight_t *rtlight)
 		break;
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
+	case RENDERPATH_SDLGPU:
 		break;
 	}
 }
@@ -3154,6 +3309,14 @@ static void gl_main_start(void)
 		r_loadgloss = false;
 		r_loadfog = true;
 		break;
+	case RENDERPATH_SDLGPU:
+		Cvar_SetValueQuick(&r_textureunits, vid.texunits);
+		Cvar_SetValueQuick(&gl_combine, 1);
+		Cvar_SetValueQuick(&r_glsl, 1);
+		r_loadnormalmap = false;
+		r_loadgloss = false;
+		r_loadfog = false;
+		break;
 	}
 
 	R_AnimCache_Free();
@@ -3238,6 +3401,8 @@ static void gl_main_shutdown(void)
 		if (r_maxqueries)
 			qglDeleteQueriesARB(r_maxqueries, r_queries);
 #endif
+		break;
+	case RENDERPATH_SDLGPU:
 		break;
 	}
 
@@ -4048,6 +4213,7 @@ void R_AnimCache_CacheVisibleEntities(void)
 		break;
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
+	case RENDERPATH_SDLGPU:
 		wanttangents = false;
 		break;
 	}
@@ -4688,6 +4854,8 @@ void R_EntityMatrix(const matrix4x4_t *matrix)
 			if (r_glsl_permutation && r_glsl_permutation->loc_ModelViewProjectionMatrix >= 0) qglUniformMatrix4fv(r_glsl_permutation->loc_ModelViewProjectionMatrix, 1, false, gl_modelviewprojection16f);
 			if (r_glsl_permutation && r_glsl_permutation->loc_ModelViewMatrix >= 0) qglUniformMatrix4fv(r_glsl_permutation->loc_ModelViewMatrix, 1, false, gl_modelview16f);
 			break;
+		case RENDERPATH_SDLGPU:
+			break;
 		}
 	}
 }
@@ -4715,7 +4883,10 @@ void R_ResetViewRendering2D_Common(int fbo, rtexture_t *depthtexture, rtexture_t
 	R_Mesh_ResetTextureState();
 	GL_PolygonOffset(0, 0);
 	R_SetStencil(false, 255, GL_KEEP, GL_KEEP, GL_KEEP, GL_ALWAYS, 128, 255);
-	qglEnable(GL_POLYGON_OFFSET_FILL);CHECKGLERROR
+	if (vid.renderpath != RENDERPATH_SDLGPU)
+	{
+		qglEnable(GL_POLYGON_OFFSET_FILL);CHECKGLERROR
+	}
 	GL_CullFace(GL_NONE);
 
 	CHECKGLERROR
@@ -4746,7 +4917,10 @@ void R_ResetViewRendering3D(int fbo, rtexture_t *depthtexture, rtexture_t *color
 	R_Mesh_ResetTextureState();
 	GL_PolygonOffset(r_refdef.polygonfactor, r_refdef.polygonoffset);
 	R_SetStencil(false, 255, GL_KEEP, GL_KEEP, GL_KEEP, GL_ALWAYS, 128, 255);
-	qglEnable(GL_POLYGON_OFFSET_FILL);CHECKGLERROR
+	if (vid.renderpath != RENDERPATH_SDLGPU)
+	{
+		qglEnable(GL_POLYGON_OFFSET_FILL);CHECKGLERROR
+	}
 	GL_CullFace(r_refdef.view.cullface_back);
 }
 
@@ -5311,6 +5485,7 @@ static void R_Bloom_StartFrame(void)
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		r_fb.usedepthtextures = false;
 		break;
 	}
@@ -5341,6 +5516,7 @@ static void R_Bloom_StartFrame(void)
 		break;
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
+	case RENDERPATH_SDLGPU:
 		return;
 	}
 
@@ -5498,6 +5674,7 @@ static void R_Bloom_StartFrame(void)
 	case RENDERPATH_GL13:
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		break;
 	}
 
@@ -5812,6 +5989,7 @@ static void R_BlendView(int fbo, rtexture_t *depthtexture, rtexture_t *colortext
 		break;
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
+	case RENDERPATH_SDLGPU:
 		if (r_refdef.viewblend[3] >= (1.0f / 256.0f))
 		{
 			// apply a color tint to the whole view
@@ -5968,6 +6146,7 @@ void R_UpdateVariables(void)
 		break;
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
+	case RENDERPATH_SDLGPU:
 		break;
 	}
 }
@@ -9846,6 +10025,7 @@ static void R_DrawWorldTextureSurfaceList(int texturenumsurfaces, const msurface
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		R_DrawTextureSurfaceList_GL20(texturenumsurfaces, texturesurfacelist, writedepth, prepass);
 		break;
 	case RENDERPATH_GL13:
@@ -9871,6 +10051,7 @@ static void R_DrawModelTextureSurfaceList(int texturenumsurfaces, const msurface
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		R_DrawTextureSurfaceList_GL20(texturenumsurfaces, texturesurfacelist, writedepth, prepass);
 		break;
 	case RENDERPATH_GL13:
@@ -9908,6 +10089,7 @@ static void R_DrawSurface_TransparentCallback(const entity_render_t *ent, const 
 			break;
 		case RENDERPATH_GL11:
 		case RENDERPATH_GL13:
+		case RENDERPATH_SDLGPU:
 			RSurf_ActiveModelEntity(ent, true, false, false);
 			break;
 		}
@@ -11293,6 +11475,7 @@ void R_DrawModelSurfaces(entity_render_t *ent, qboolean skysurfaces, qboolean wr
 			break;
 		case RENDERPATH_GL11:
 		case RENDERPATH_GL13:
+		case RENDERPATH_SDLGPU:
 			RSurf_ActiveModelEntity(ent, model->wantnormals, false, false);
 			break;
 		}
@@ -11307,6 +11490,7 @@ void R_DrawModelSurfaces(entity_render_t *ent, qboolean skysurfaces, qboolean wr
 			break;
 		case RENDERPATH_GL11:
 		case RENDERPATH_GL13:
+		case RENDERPATH_SDLGPU:
 			RSurf_ActiveModelEntity(ent, true, false, false);
 			break;
 		}

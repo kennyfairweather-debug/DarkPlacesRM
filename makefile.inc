@@ -71,6 +71,7 @@ OBJ_CL= \
 	r_lerpanim.o \
 	r_lightning.o \
 	r_modules.o \
+	r_sdlgpu.o \
 	r_sky.o \
 	r_sprites.o \
 	vid_shared.o \

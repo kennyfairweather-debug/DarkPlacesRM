@@ -494,6 +494,7 @@ static void R_Shadow_SetShadowMode(void)
 		case RENDERPATH_GL11:
 		case RENDERPATH_GL13:
 		case RENDERPATH_GLES2:
+		case RENDERPATH_SDLGPU:
 			break;
 		}
 	}
@@ -613,6 +614,7 @@ static void r_shadow_start(void)
 		// these renderpaths do not currently have the code to display the bouncegrid, so disable it on them...
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
+	case RENDERPATH_SDLGPU:
 		break;
 	}
 }
@@ -2043,6 +2045,7 @@ void R_Shadow_RenderMode_Begin(void)
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		r_shadow_lightingrendermode = R_SHADOW_RENDERMODE_LIGHT_GLSL;
 		break;
 	case RENDERPATH_GL11:
@@ -5301,6 +5304,7 @@ void R_Shadow_PrepareLights(int fbo, rtexture_t *depthtexture, rtexture_t *color
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		r_shadow_usingdeferredprepass = false;
 		break;
 	}

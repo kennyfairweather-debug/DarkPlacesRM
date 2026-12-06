@@ -28,6 +28,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "image.h"
 #include "utf8lib.h"
 #include "vid_touchscreen.h"
+#ifdef DP_SDL3
+#include "r_sdlgpu.h"
+#endif
 
 #ifndef __IPHONEOS__
 #ifdef MACOSX
@@ -1083,6 +1086,8 @@ void Sys_SendKeyEvents( void )
 						vid.height = event.window.data2;
 						win_half_width = vid.width >> 1;
 						win_half_height = vid.height >> 1;
+						if (vid.renderpath == RENDERPATH_SDLGPU)
+							SDLGPU_Resize(vid.width, vid.height);
 						if (vid_softsurface)
 						{
 							SDL_DestroySurface(vid_softsurface);
@@ -2094,6 +2099,9 @@ void VID_Init (void)
 #endif
 	Cvar_RegisterVariable(&vid_sdl_use_scancodes);
 #ifdef DP_SDL3
+	Cvar_RegisterVariable(&vid_sdlgpu);
+#endif
+#ifdef DP_SDL3
 	if (!SDL_Init(SDL_INIT_VIDEO))
 		Sys_Error ("Failed to init SDL3 video subsystem: %s", SDL_GetError());
 	if (!SDL_InitSubSystem(SDL_INIT_JOYSTICK))
@@ -2611,11 +2619,126 @@ extern cvar_t gl_info_version;
 extern cvar_t gl_info_platform;
 extern cvar_t gl_info_driver;
 
+#ifdef DP_SDL3
+static qboolean VID_InitModeSDLGPU(viddef_mode_t *mode)
+{
+	SDL_WindowFlags windowflags = 0;
+
+	win_half_width = mode->width >> 1;
+	win_half_height = mode->height >> 1;
+
+	if (vid_resizable.integer)
+		windowflags |= SDL_WINDOW_RESIZABLE;
+
+	SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, vid_desktopfullscreen.integer ? "0" : "1");
+	VID_OutputVersion();
+
+#ifdef DP_MOBILETOUCH
+	mode->fullscreen = true;
+	windowflags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS;
+#endif
+
+	vid_isfullscreen = false;
+	if (mode->fullscreen)
+	{
+		if (vid_desktopfullscreen.integer || sys_first_run.integer)
+		{
+			vid_mode_t *m = VID_GetDesktopMode();
+			mode->width = m->width;
+			mode->height = m->height;
+		}
+		windowflags |= SDL_WINDOW_FULLSCREEN;
+		vid_isfullscreen = true;
+	}
+
+	video_bpp = mode->bitsperpixel;
+	window_flags = windowflags;
+	window = SDL_CreateWindow(gamename, mode->width, mode->height, windowflags);
+	if (window == NULL)
+	{
+		Con_Printf("SDLGPU: Failed to create window %ix%i: %s\n", mode->width, mode->height, SDL_GetError());
+		VID_Shutdown();
+		return false;
+	}
+	VID_SetIcon();
+	SDL_GetWindowSize(window, &mode->width, &mode->height);
+	win_half_width = mode->width >> 1;
+	win_half_height = mode->height >> 1;
+	if (!SDL_HasScreenKeyboardSupport())
+		SDL_StartTextInput(window);
+
+	if (!SDLGPU_Init(window, mode->width, mode->height, vid_vsync.integer != 0))
+	{
+		Con_Printf("SDLGPU: Failed to initialize SDL_GPU device, falling back to OpenGL\n");
+		SDL_DestroyWindow(window);
+		window = NULL;
+		return false;
+	}
+
+	vid_softsurface = NULL;
+	vid.softpixels = NULL;
+	vid_usingvsync = (vid_vsync.integer != 0);
+
+	// Configure renderer capabilities for SDL_GPU path
+	memset(&vid.support, 0, sizeof(vid.support));
+	vid.support.arb_texture_non_power_of_two = true;
+	vid.support.ext_texture_edge_clamp = true;
+	vid.support.ext_blend_subtract = true;
+	vid.support.ext_blend_func_separate = true;
+	vid.support.ext_texture_filter_anisotropic = true;
+	vid.support.arb_texture_compression = true;
+	vid.support.ext_texture_compression_s3tc = true;
+	vid.support.ext_texture_srgb = false;
+	vid.support.ext_framebuffer_object = false;
+	vid.support.arb_vertex_buffer_object = true;
+	vid.maxtexturesize_2d = 8192;
+	vid.maxtexturesize_3d = 0;
+	vid.maxtexturesize_cubemap = 0;
+	vid.max_anisotropy = 8;
+	vid.texunits = 8;
+	vid.teximageunits = 8;
+	vid.texarrayunits = 8;
+	vid.renderpath = RENDERPATH_SDLGPU;
+	vid.sRGBcapable2D = false;
+	vid.sRGBcapable3D = false;
+	vid.allowalphatocoverage = false;
+
+	gl_vendor = "SDL3";
+	gl_renderer = SDLGPU_GetDriverName();
+	gl_version = "SDL_GPU 3.x";
+	gl_extensions = "";
+	gl_platform = "SDL3_GPU";
+	gl_platformextensions = "";
+	strlcpy(gl_driver, gl_renderer, sizeof(gl_driver));
+
+	Cvar_SetQuick(&gl_info_vendor, gl_vendor);
+	Cvar_SetQuick(&gl_info_renderer, gl_renderer);
+	Cvar_SetQuick(&gl_info_version, gl_version);
+	Cvar_SetQuick(&gl_info_extensions, gl_extensions);
+	Cvar_SetQuick(&gl_info_platform, gl_platform);
+	Cvar_SetQuick(&gl_info_driver, gl_driver);
+
+	Con_Printf("Using SDL_GPU rendering path (%s)\n", gl_renderer);
+
+	vid_hidden = false;
+	vid_activewindow = false;
+	vid_hasfocus = true;
+	vid_usingmouse = false;
+	vid_usinghidecursor = false;
+	return true;
+}
+#endif
+
 qboolean VID_InitMode(viddef_mode_t *mode)
 {
 #ifdef DP_SDL3
 	if (!SDL_WasInit(SDL_INIT_VIDEO) && !SDL_InitSubSystem(SDL_INIT_VIDEO))
 		Sys_Error ("Failed to init SDL3 video subsystem: %s", SDL_GetError());
+	if ((vid_sdlgpu.integer || COM_CheckParm("-sdlgpu")) && !COM_CheckParm("-gl20"))
+	{
+		if (VID_InitModeSDLGPU(mode))
+			return true;
+	}
 #else
 	if (!SDL_WasInit(SDL_INIT_VIDEO) && SDL_InitSubSystem(SDL_INIT_VIDEO) < 0)
 		Sys_Error ("Failed to init SDL video subsystem: %s", SDL_GetError());
@@ -2642,6 +2765,8 @@ void VID_Shutdown (void)
 	vid.softdepthpixels = NULL;
 
 #ifdef DP_SDL3
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		SDLGPU_Shutdown();
 	if (context)
 	{
 		SDL_GL_DestroyContext(context);
@@ -2691,6 +2816,20 @@ void VID_Finish (void)
 
 	if (!vid_hidden)
 	{
+#ifdef DP_SDL3
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+			qboolean vid_usevsync = (vid_vsync.integer && !cls.timedemo);
+			if (vid_usingvsync != vid_usevsync)
+			{
+				vid_usingvsync = vid_usevsync;
+				SDLGPU_SetVSync(vid_usevsync);
+				Con_DPrintf("Vsync %s\n", vid_usevsync ? "activated" : "deactivated");
+			}
+			SDLGPU_EndFrameAndPresent();
+			return;
+		}
+#endif
 		CHECKGLERROR
 		if (r_speeds.integer == 2 || gl_finish.integer)
 			GL_Finish();
@@ -2713,6 +2852,12 @@ void VID_Finish (void)
 		}
 		SDL_GL_SwapWindow(window);
 	}
+#ifdef DP_SDL3
+	else if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+		SDLGPU_BeginFrame();
+	}
+#endif
 }
 
 vid_mode_t *VID_GetDesktopMode(void)

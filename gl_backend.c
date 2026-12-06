@@ -2,6 +2,9 @@
 #include "quakedef.h"
 #include "cl_collision.h"
 #include "dpsoftrast.h"
+#ifdef DP_SDL3
+#include "r_sdlgpu.h"
+#endif
 
 // on GLES we have to use some proper #define's
 #ifndef GL_FRAMEBUFFER
@@ -362,6 +365,12 @@ static void R_Mesh_SetUseVBO(void)
 		gl_state.usevbo_dynamicvertex = (vid.support.arb_vertex_buffer_object && gl_vbo_dynamicvertex.integer) || vid.forcevbo;
 		gl_state.usevbo_dynamicindex = (vid.support.arb_vertex_buffer_object && gl_vbo_dynamicindex.integer) || vid.forcevbo;
 		break;
+	case RENDERPATH_SDLGPU:
+		gl_state.usevbo_staticvertex = (vid.support.arb_vertex_buffer_object && gl_vbo.integer) || vid.forcevbo;
+		gl_state.usevbo_staticindex = (vid.support.arb_vertex_buffer_object && (gl_vbo.integer == 1 || gl_vbo.integer == 3)) || vid.forcevbo;
+		gl_state.usevbo_dynamicvertex = false;
+		gl_state.usevbo_dynamicindex = false;
+		break;
 	}
 }
 
@@ -377,7 +386,7 @@ static void gl_backend_start(void)
 	CHECKGLERROR
 
 	GL_Backend_ResetState();
-	if (vid.support.ext_framebuffer_object)
+	if (vid.renderpath != RENDERPATH_SDLGPU && vid.support.ext_framebuffer_object)
 		qglGetIntegerv(GL_FRAMEBUFFER_BINDING, &gl_state.defaultframebufferobject);
 }
 
@@ -478,6 +487,13 @@ void R_Viewport_TransformToScreen(const r_viewport_t *v, const vec4_t in, vec4_t
 
 void GL_Finish(void)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		SDLGPU_Flush();
+#endif
+		return;
+	}
 	qglFinish();
 }
 
@@ -955,6 +971,11 @@ void R_SetViewport(const r_viewport_t *v)
 		CHECKGLERROR
 		qglViewport(v->x, v->y, v->width, v->height);CHECKGLERROR
 		break;
+	case RENDERPATH_SDLGPU:
+#ifdef DP_SDL3
+		SDLGPU_SetViewport(v->x, v->y, v->width, v->height, gl_state.depthrange[0], gl_state.depthrange[1]);
+#endif
+		break;
 	}
 
 	// force an update of the derived matrices
@@ -1004,6 +1025,8 @@ static const GLuint drawbuffers[4] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1
 #endif
 int R_Mesh_CreateFramebufferObject(rtexture_t *depthtexture, rtexture_t *colortexture, rtexture_t *colortexture2, rtexture_t *colortexture3, rtexture_t *colortexture4)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return 0;
 	if (vid.support.arb_framebuffer_object)
 	{
 		int temp;
@@ -1133,6 +1156,8 @@ int R_Mesh_CreateFramebufferObject(rtexture_t *depthtexture, rtexture_t *colorte
 
 void R_Mesh_DestroyFramebufferObject(int fbo)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return;
 	if (fbo)
 	{
 		// GL clears the binding if we delete something bound
@@ -1147,6 +1172,11 @@ void R_Mesh_SetRenderTargets(int fbo, rtexture_t *depthtexture, rtexture_t *colo
 	unsigned int i;
 	unsigned int j;
 	rtexture_t *textures[5];
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+		gl_state.framebufferobject = fbo;
+		return;
+	}
 	Vector4Set(textures, colortexture, colortexture2, colortexture3, colortexture4);
 	textures[4] = depthtexture;
 	// unbind any matching textures immediately, otherwise D3D will complain about a bound texture being used as a render target
@@ -1311,6 +1341,26 @@ static void GL_Backend_ResetState(void)
 		}
 		CHECKGLERROR
 		break;
+	case RENDERPATH_SDLGPU:
+		gl_state.depthrange[0] = 0.0f;
+		gl_state.depthrange[1] = 1.0f;
+		gl_state.unit = MAX_TEXTUREUNITS;
+		gl_state.clientunit = MAX_TEXTUREUNITS;
+#ifdef DP_SDL3
+		SDLGPU_SetColorMask(1, 1, 1, 1);
+		SDLGPU_SetBlendFunc(gl_state.blendfunc1, gl_state.blendfunc2);
+		SDLGPU_SetBlendSubtract(false);
+		SDLGPU_SetCullFace(GL_NONE);
+		SDLGPU_SetDepthFunc(GL_LEQUAL);
+		SDLGPU_SetDepthTest(true);
+		SDLGPU_SetDepthMask(true);
+		SDLGPU_SetDepthRange(0.0f, 1.0f);
+		SDLGPU_SetPolygonOffset(0.0f, 0.0f);
+		SDLGPU_SetAlphaTest(false);
+		SDLGPU_SetColor(1.0f, 1.0f, 1.0f, 1.0f);
+		SDLGPU_SetScissorTest(false);
+#endif
+		break;
 	}
 }
 
@@ -1319,7 +1369,7 @@ void GL_ActiveTexture(unsigned int num)
 	if (gl_state.unit != num)
 	{
 		gl_state.unit = num;
-		if (qglActiveTexture)
+		if (vid.renderpath != RENDERPATH_SDLGPU && qglActiveTexture)
 		{
 			CHECKGLERROR
 			qglActiveTexture(GL_TEXTURE0 + gl_state.unit);
@@ -1348,6 +1398,7 @@ void GL_ClientActiveTexture(unsigned int num)
 			break;
 		case RENDERPATH_GL20:
 		case RENDERPATH_GLES2:
+		case RENDERPATH_SDLGPU:
 			break;
 		}
 	}
@@ -1361,6 +1412,14 @@ void GL_BlendFunc(int blendfunc1, int blendfunc2)
 		gl_state.blendfunc1 = blendfunc1;
 		gl_state.blendfunc2 = blendfunc2;
 		blendenable = (gl_state.blendfunc1 != GL_ONE || gl_state.blendfunc2 != GL_ZERO);
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+			gl_state.blend = blendenable;
+#ifdef DP_SDL3
+			SDLGPU_SetBlendFunc(blendfunc1, blendfunc2);
+#endif
+			return;
+		}
 		CHECKGLERROR
 		if (qglBlendFuncSeparate)
 		{
@@ -1390,6 +1449,13 @@ void GL_DepthMask(int state)
 	if (gl_state.depthmask != state)
 	{
 		gl_state.depthmask = state;
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_SetDepthMask(state != 0);
+#endif
+			return;
+		}
 		CHECKGLERROR
 		qglDepthMask(gl_state.depthmask);CHECKGLERROR
 	}
@@ -1400,6 +1466,13 @@ void GL_DepthTest(int state)
 	if (gl_state.depthtest != state)
 	{
 		gl_state.depthtest = state;
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_SetDepthTest(state != 0);
+#endif
+			return;
+		}
 		CHECKGLERROR
 		if (gl_state.depthtest)
 		{
@@ -1417,6 +1490,13 @@ void GL_DepthFunc(int state)
 	if (gl_state.depthfunc != state)
 	{
 		gl_state.depthfunc = state;
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_SetDepthFunc(state);
+#endif
+			return;
+		}
 		CHECKGLERROR
 		qglDepthFunc(gl_state.depthfunc);CHECKGLERROR
 	}
@@ -1428,6 +1508,13 @@ void GL_DepthRange(float nearfrac, float farfrac)
 	{
 		gl_state.depthrange[0] = nearfrac;
 		gl_state.depthrange[1] = farfrac;
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_SetDepthRange(nearfrac, farfrac);
+#endif
+			return;
+		}
 #ifdef USE_GLES2
 		qglDepthRangef(gl_state.depthrange[0], gl_state.depthrange[1]);
 #else
@@ -1438,6 +1525,8 @@ void GL_DepthRange(float nearfrac, float farfrac)
 
 void R_SetStencilSeparate(qboolean enable, int writemask, int frontfail, int frontzfail, int frontzpass, int backfail, int backzfail, int backzpass, int frontcompare, int backcompare, int comparereference, int comparemask)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return;
 	CHECKGLERROR
 	if (enable)
 	{
@@ -1473,6 +1562,8 @@ void R_SetStencilSeparate(qboolean enable, int writemask, int frontfail, int fro
 
 void R_SetStencil(qboolean enable, int writemask, int fail, int zfail, int zpass, int compare, int comparereference, int comparemask)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return;
 	CHECKGLERROR
 	if (enable)
 	{
@@ -1500,6 +1591,13 @@ void GL_PolygonOffset(float planeoffset, float depthoffset)
 	{
 		gl_state.polygonoffset[0] = planeoffset;
 		gl_state.polygonoffset[1] = depthoffset;
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_SetPolygonOffset(planeoffset, depthoffset);
+#endif
+			return;
+		}
 		qglPolygonOffset(gl_state.polygonoffset[0], gl_state.polygonoffset[1]);
 	}
 }
@@ -1515,6 +1613,13 @@ void GL_SetMirrorState(qboolean state)
 			gl_state.cullface = GL_BACK;
 		else
 			return;
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_SetCullFace(gl_state.cullfaceenable ? gl_state.cullface : GL_NONE);
+#endif
+			return;
+		}
 		qglCullFace(gl_state.cullface);CHECKGLERROR
 	}
 }
@@ -1527,6 +1632,22 @@ void GL_CullFace(int state)
 			state = GL_BACK;
 		else if(state == GL_BACK)
 			state = GL_FRONT;
+	}
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+		if (state != GL_NONE)
+		{
+			gl_state.cullfaceenable = true;
+			gl_state.cullface = state;
+		}
+		else
+		{
+			gl_state.cullfaceenable = false;
+		}
+#ifdef DP_SDL3
+		SDLGPU_SetCullFace(state);
+#endif
+		return;
 	}
 	CHECKGLERROR
 
@@ -1578,6 +1699,11 @@ void GL_AlphaTest(int state)
 		case RENDERPATH_GL20:
 		case RENDERPATH_GLES2:
 			break;
+		case RENDERPATH_SDLGPU:
+#ifdef DP_SDL3
+			SDLGPU_SetAlphaTest(state != 0);
+#endif
+			break;
 		}
 	}
 }
@@ -1592,6 +1718,7 @@ void GL_AlphaToCoverage(qboolean state)
 		case RENDERPATH_GL11:
 		case RENDERPATH_GL13:
 		case RENDERPATH_GLES2:
+		case RENDERPATH_SDLGPU:
 			break;
 		case RENDERPATH_GL20:
 #ifdef GL_SAMPLE_ALPHA_TO_COVERAGE_ARB
@@ -1620,6 +1747,13 @@ void GL_ColorMask(int r, int g, int b, int a)
 	if (gl_state.colormask != state)
 	{
 		gl_state.colormask = state;
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_SetColorMask(r, g, b, a);
+#endif
+			return;
+		}
 		CHECKGLERROR
 		qglColorMask((GLboolean)r, (GLboolean)g, (GLboolean)b, (GLboolean)a);CHECKGLERROR
 	}
@@ -1647,12 +1781,24 @@ void GL_Color(float cr, float cg, float cb, float ca)
 		case RENDERPATH_GLES2:
 			qglVertexAttrib4f(GLSLATTRIB_COLOR, cr, cg, cb, ca);
 			break;
+		case RENDERPATH_SDLGPU:
+#ifdef DP_SDL3
+			SDLGPU_SetColor(cr, cg, cb, ca);
+#endif
+			break;
 		}
 	}
 }
 
 void GL_Scissor (int x, int y, int width, int height)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		SDLGPU_SetScissor(x, y, width, height);
+#endif
+		return;
+	}
 	CHECKGLERROR
 	qglScissor(x, y,width,height);
 	CHECKGLERROR
@@ -1663,6 +1809,13 @@ void GL_ScissorTest(int state)
 	if (gl_state.scissortest != state)
 	{
 		gl_state.scissortest = state;
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_SetScissorTest(state != 0);
+#endif
+			return;
+		}
 		CHECKGLERROR
 		if(gl_state.scissortest)
 			qglEnable(GL_SCISSOR_TEST);
@@ -1683,6 +1836,13 @@ void GL_Clear(int mask, const float *colorvalue, float depthvalue, int stencilva
 	{
 		mask &= ~GL_STENCIL_BUFFER_BIT;
 		stencilvalue = 0;
+	}
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		SDLGPU_Clear(mask, colorvalue, depthvalue, stencilvalue);
+#endif
+		return;
 	}
 	CHECKGLERROR
 	if (mask & GL_COLOR_BUFFER_BIT)
@@ -1713,6 +1873,13 @@ void GL_ReadPixelsBGRA(int x, int y, int width, int height, unsigned char *outpi
 	int b;
 //	int a;
 #endif
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		SDLGPU_ReadPixelsBGRA(x, y, width, height, outpixels);
+#endif
+		return;
+	}
 	CHECKGLERROR
 #ifndef GL_BGRA
 	qglReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, outpixels);CHECKGLERROR
@@ -1781,6 +1948,8 @@ unsigned int GL_Backend_CompileProgram(int vertexstrings_count, const char **ver
 	GLint programlinked;
 	GLuint programobject = 0;
 	char linklog[MAX_INPUTLINE];
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return 0;
 	CHECKGLERROR
 
 	programobject = qglCreateProgram();CHECKGLERROR
@@ -1847,6 +2016,8 @@ cleanup:
 
 void GL_Backend_FreeProgram(unsigned int prog)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return;
 	CHECKGLERROR
 	qglDeleteProgram(prog);
 	CHECKGLERROR
@@ -2304,6 +2475,32 @@ void R_Mesh_Draw(int firstvertex, int numvertices, int firsttriangle, int numtri
 				CHECKGLERROR
 			}
 			break;
+		case RENDERPATH_SDLGPU:
+#ifdef DP_SDL3
+			SDLGPU_Draw(
+				firstvertex, numvertices, numtriangles,
+				element3i, element3i_indexbuffer ? element3i_indexbuffer->devicebuffer : NULL, (size_t)element3i_bufferoffset,
+				element3s, element3s_indexbuffer ? element3s_indexbuffer->devicebuffer : NULL, (size_t)element3s_bufferoffset,
+				gl_state.pointer_vertex_pointer, gl_state.pointer_vertex_stride,
+				gl_state.pointer_vertex_vertexbuffer ? gl_state.pointer_vertex_vertexbuffer->devicebuffer : NULL, gl_state.pointer_vertex_offset,
+				gl_state.pointer_color_enabled ? gl_state.pointer_color_pointer : NULL,
+				gl_state.pointer_color_stride,
+				gl_state.pointer_color_components,
+				gl_state.pointer_color_gltype,
+				(gl_state.pointer_color_enabled && gl_state.pointer_color_vertexbuffer) ? gl_state.pointer_color_vertexbuffer->devicebuffer : NULL, gl_state.pointer_color_offset,
+				gl_state.units[3].arrayenabled ? gl_state.units[3].pointer_texcoord_pointer : NULL,
+				gl_state.units[3].pointer_texcoord_stride,
+				(gl_state.units[3].arrayenabled && gl_state.units[3].pointer_texcoord_vertexbuffer) ? gl_state.units[3].pointer_texcoord_vertexbuffer->devicebuffer : NULL, gl_state.units[3].pointer_texcoord_offset,
+				gl_state.units[0].arrayenabled ? gl_state.units[0].pointer_texcoord_pointer : NULL,
+				gl_state.units[0].pointer_texcoord_stride,
+				(gl_state.units[0].arrayenabled && gl_state.units[0].pointer_texcoord_vertexbuffer) ? gl_state.units[0].pointer_texcoord_vertexbuffer->devicebuffer : NULL, gl_state.units[0].pointer_texcoord_offset,
+				gl_state.units[4].arrayenabled ? gl_state.units[4].pointer_texcoord_pointer : NULL,
+				gl_state.units[4].pointer_texcoord_stride,
+				(gl_state.units[4].arrayenabled && gl_state.units[4].pointer_texcoord_vertexbuffer) ? gl_state.units[4].pointer_texcoord_vertexbuffer->devicebuffer : NULL, gl_state.units[4].pointer_texcoord_offset,
+				gl_modelviewprojection16f
+			);
+#endif
+			break;
 		}
 	}
 }
@@ -2317,6 +2514,11 @@ void R_Mesh_Finish(void)
 r_meshbuffer_t *R_Mesh_CreateMeshBuffer(const void *data, size_t size, const char *name, qboolean isindexbuffer, qboolean isuniformbuffer, qboolean isdynamic, qboolean isindex16)
 {
 	r_meshbuffer_t *buffer;
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+		if (isuniformbuffer || isdynamic)
+			return NULL;
+	}
 	if (isuniformbuffer)
 	{
 		if (!vid.support.arb_uniform_buffer_object)
@@ -2359,6 +2561,21 @@ void R_Mesh_UpdateMeshBuffer(r_meshbuffer_t *buffer, const void *data, size_t si
 	}
 	if (!subdata)
 		buffer->size = size;
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		if (!buffer->devicebuffer)
+			buffer->devicebuffer = SDLGPU_CreateBuffer(data, size, buffer->isindexbuffer);
+		else if (subdata)
+			SDLGPU_UpdateBuffer(buffer->devicebuffer, data, size, offset);
+		else
+		{
+			SDLGPU_DestroyBuffer(buffer->devicebuffer);
+			buffer->devicebuffer = SDLGPU_CreateBuffer(data, size, buffer->isindexbuffer);
+		}
+#endif
+		return;
+	}
 	if (!buffer->bufferobject)
 		qglGenBuffersARB(1, (GLuint *)&buffer->bufferobject);
 	if (buffer->isuniformbuffer)
@@ -2388,6 +2605,18 @@ void R_Mesh_DestroyMeshBuffer(r_meshbuffer_t *buffer)
 {
 	if (!buffer)
 		return;
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		if (buffer->devicebuffer)
+		{
+			SDLGPU_DestroyBuffer(buffer->devicebuffer);
+			buffer->devicebuffer = NULL;
+		}
+#endif
+		Mem_ExpandableArray_FreeRecord(&gl_state.meshbufferarray, (void *)buffer);
+		return;
+	}
 	// GL clears the binding if we delete something bound
 	if (gl_state.uniformbufferobject == buffer->bufferobject)
 		gl_state.uniformbufferobject = 0;
@@ -2487,6 +2716,14 @@ void R_Mesh_VertexPointer(int components, int gltype, size_t stride, const void 
 			qglVertexAttribPointer(GLSLATTRIB_POSITION, components, gltype & ~0x80000000, (gltype & 0x80000000) == 0, (GLsizei)stride, bufferobject ? (void *)bufferoffset : pointer);CHECKGLERROR
 		}
 		break;
+	case RENDERPATH_SDLGPU:
+		gl_state.pointer_vertex_components = components;
+		gl_state.pointer_vertex_gltype = gltype;
+		gl_state.pointer_vertex_stride = stride;
+		gl_state.pointer_vertex_pointer = pointer;
+		gl_state.pointer_vertex_vertexbuffer = vertexbuffer;
+		gl_state.pointer_vertex_offset = bufferoffset;
+		break;
 	}
 }
 
@@ -2577,6 +2814,22 @@ void R_Mesh_ColorPointer(int components, int gltype, size_t stride, const void *
 			}
 		}
 		break;
+	case RENDERPATH_SDLGPU:
+		if (pointer)
+		{
+			gl_state.pointer_color_enabled = true;
+			gl_state.pointer_color_components = components;
+			gl_state.pointer_color_gltype = gltype;
+			gl_state.pointer_color_stride = stride;
+			gl_state.pointer_color_pointer = pointer;
+			gl_state.pointer_color_vertexbuffer = vertexbuffer;
+			gl_state.pointer_color_offset = bufferoffset;
+		}
+		else
+		{
+			gl_state.pointer_color_enabled = false;
+		}
+		break;
 	}
 }
 
@@ -2664,6 +2917,22 @@ void R_Mesh_TexCoordPointer(unsigned int unitnum, int components, int gltype, si
 			}
 		}
 		break;
+	case RENDERPATH_SDLGPU:
+		if (pointer)
+		{
+			unit->arrayenabled = true;
+			unit->pointer_texcoord_components = components;
+			unit->pointer_texcoord_gltype = gltype;
+			unit->pointer_texcoord_stride = stride;
+			unit->pointer_texcoord_pointer = pointer;
+			unit->pointer_texcoord_vertexbuffer = vertexbuffer;
+			unit->pointer_texcoord_offset = bufferoffset;
+		}
+		else
+		{
+			unit->arrayenabled = false;
+		}
+		break;
 	}
 }
 
@@ -2683,6 +2952,8 @@ int R_Mesh_TexBound(unsigned int unitnum, int id)
 
 void R_Mesh_CopyToTexture(rtexture_t *tex, int tx, int ty, int sx, int sy, int width, int height)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return;
 	R_Mesh_TexBind(0, tex);
 	GL_ActiveTexture(0);CHECKGLERROR
 	qglCopyTexSubImage2D(GL_TEXTURE_2D, 0, tx, ty, sx, sy, width, height);CHECKGLERROR
@@ -2731,6 +3002,22 @@ void R_Mesh_TexBind(unsigned int unitnum, rtexture_t *tex)
 		case GL_TEXTURE_2D: if (unit->t2d != texnum) {GL_ActiveTexture(unitnum);unit->t2d = texnum;qglBindTexture(GL_TEXTURE_2D, unit->t2d);CHECKGLERROR}break;
 		case GL_TEXTURE_3D: if (unit->t3d != texnum) {GL_ActiveTexture(unitnum);unit->t3d = texnum;qglBindTexture(GL_TEXTURE_3D, unit->t3d);CHECKGLERROR}break;
 		case GL_TEXTURE_CUBE_MAP: if (unit->tcubemap != texnum) {GL_ActiveTexture(unitnum);unit->tcubemap = texnum;qglBindTexture(GL_TEXTURE_CUBE_MAP, unit->tcubemap);CHECKGLERROR}break;
+		}
+		break;
+	case RENDERPATH_SDLGPU:
+		if (!tex)
+		{
+			tex = r_texture_white;
+			if (!tex)
+				return;
+		}
+		unit->texture = tex;
+		texnum = R_GetTexture(tex);
+		switch(tex->gltexturetypeenum)
+		{
+		case GL_TEXTURE_2D: unit->t2d = texnum; break;
+		case GL_TEXTURE_3D: unit->t3d = texnum; break;
+		case GL_TEXTURE_CUBE_MAP: unit->tcubemap = texnum; break;
 		}
 		break;
 	case RENDERPATH_GL11:
@@ -2824,6 +3111,8 @@ void R_Mesh_TexBind(unsigned int unitnum, rtexture_t *tex)
 
 void R_Mesh_TexMatrix(unsigned int unitnum, const matrix4x4_t *matrix)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return;
 #ifdef GL_MODELVIEW
 	if (matrix && matrix->m[3][3])
 	{
@@ -2869,6 +3158,7 @@ void R_Mesh_TexCombine(unsigned int unitnum, int combinergb, int combinealpha, i
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		// do nothing
 		break;
 	case RENDERPATH_GL13:
@@ -2956,6 +3246,7 @@ void R_Mesh_ResetTextureState(void)
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		break;
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
@@ -2979,6 +3270,7 @@ void R_Mesh_PrepareVertices_Vertex3f(int numvertices, const float *vertex3f, con
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		if (vertexbuffer)
 		{
 			R_Mesh_VertexPointer(3, GL_FLOAT, sizeof(float[3]), vertex3f, vertexbuffer, bufferoffset);
@@ -3069,6 +3361,7 @@ void R_Mesh_PrepareVertices_Generic_Arrays(int numvertices, const float *vertex3
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		if (gl_state.usevbo_dynamicvertex)
 		{
 			r_meshbuffer_t *buffer_vertex3f = NULL;
@@ -3129,6 +3422,7 @@ void R_Mesh_PrepareVertices_Generic(int numvertices, const r_vertexgeneric_t *ve
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		if (vertexbuffer)
 		{
 			R_Mesh_VertexPointer(     3, GL_FLOAT        , sizeof(*vertex), vertex->vertex3f          , vertexbuffer, bufferoffset + (int)((unsigned char *)vertex->vertex3f           - (unsigned char *)vertex));
@@ -3195,6 +3489,7 @@ void R_Mesh_PrepareVertices_Mesh_Arrays(int numvertices, const float *vertex3f, 
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		if (gl_state.usevbo_dynamicvertex)
 		{
 			r_meshbuffer_t *buffer_vertex3f = NULL;
@@ -3258,6 +3553,13 @@ void R_Mesh_PrepareVertices_Mesh_Arrays(int numvertices, const float *vertex3f, 
 
 void GL_BlendEquationSubtract(qboolean negated)
 {
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		SDLGPU_SetBlendSubtract(negated);
+#endif
+		return;
+	}
 	if(negated)
 	{
 		qglBlendEquationEXT(GL_FUNC_REVERSE_SUBTRACT);

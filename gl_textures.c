@@ -5,6 +5,9 @@
 #include "image_png.h"
 #include "intoverflow.h"
 #include "dpsoftrast.h"
+#ifdef DP_SDL3
+#include "r_sdlgpu.h"
+#endif
 
 #ifndef GL_TEXTURE_3D
 #define GL_TEXTURE_3D				0x806F
@@ -263,8 +266,8 @@ static textypeinfo_t *R_GetTexTypeInfo(textype_t textype, int flags)
 	case TEXTYPE_DXT3: return &textype_dxt3;
 	case TEXTYPE_DXT5: return &textype_dxt5;
 	case TEXTYPE_PALETTE: return (flags & TEXF_ALPHA) ? &textype_palette_alpha : &textype_palette;
-	case TEXTYPE_RGBA: return ((flags & TEXF_COMPRESS) && vid.support.ext_texture_compression_s3tc) ? ((flags & TEXF_ALPHA) ? &textype_rgba_alpha_compress : &textype_rgba_compress) : ((flags & TEXF_ALPHA) ? &textype_rgba_alpha : &textype_rgba);
-	case TEXTYPE_BGRA: return ((flags & TEXF_COMPRESS) && vid.support.ext_texture_compression_s3tc) ? ((flags & TEXF_ALPHA) ? &textype_bgra_alpha_compress : &textype_bgra_compress) : ((flags & TEXF_ALPHA) ? &textype_bgra_alpha : &textype_bgra);
+	case TEXTYPE_RGBA: return ((flags & TEXF_COMPRESS) && vid.support.ext_texture_compression_s3tc && vid.renderpath != RENDERPATH_SDLGPU) ? ((flags & TEXF_ALPHA) ? &textype_rgba_alpha_compress : &textype_rgba_compress) : ((flags & TEXF_ALPHA) ? &textype_rgba_alpha : &textype_rgba);
+	case TEXTYPE_BGRA: return ((flags & TEXF_COMPRESS) && vid.support.ext_texture_compression_s3tc && vid.renderpath != RENDERPATH_SDLGPU) ? ((flags & TEXF_ALPHA) ? &textype_bgra_alpha_compress : &textype_bgra_compress) : ((flags & TEXF_ALPHA) ? &textype_bgra_alpha : &textype_bgra);
 	case TEXTYPE_ALPHA: return &textype_alpha;
 	case TEXTYPE_COLORBUFFER: return &textype_colorbuffer;
 	case TEXTYPE_COLORBUFFER16F: return &textype_colorbuffer16f;
@@ -349,10 +352,19 @@ void R_FreeTexture(rtexture_t *rt)
 
 	if (glt->texnum)
 	{
-		CHECKGLERROR
-		qglDeleteTextures(1, (GLuint *)&glt->texnum);CHECKGLERROR
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+		{
+#ifdef DP_SDL3
+			SDLGPU_DestroyTexture(glt->texnum);
+#endif
+		}
+		else
+		{
+			CHECKGLERROR
+			qglDeleteTextures(1, (GLuint *)&glt->texnum);CHECKGLERROR
+		}
 	}
-	if (glt->renderbuffernum)
+	if (glt->renderbuffernum && vid.renderpath != RENDERPATH_SDLGPU)
 	{
 		CHECKGLERROR
 		qglDeleteRenderbuffers(1, (GLuint *)&glt->renderbuffernum);CHECKGLERROR
@@ -452,6 +464,8 @@ static void GL_TextureMode_f (void)
 
 	// change all the existing mipmap texture objects
 	// FIXME: force renderer(/client/something?) restart instead?
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return;
 	CHECKGLERROR
 	GL_ActiveTexture(0);
 	for (pool = gltexturepoolchain;pool;pool = pool->next)
@@ -615,9 +629,12 @@ static void R_TextureStats_f(void)
 static void r_textures_start(void)
 {
 	// LordHavoc: allow any alignment
-	CHECKGLERROR
-	qglPixelStorei(GL_UNPACK_ALIGNMENT, 1);CHECKGLERROR
-	qglPixelStorei(GL_PACK_ALIGNMENT, 1);CHECKGLERROR
+	if (vid.renderpath != RENDERPATH_SDLGPU)
+	{
+		CHECKGLERROR
+		qglPixelStorei(GL_UNPACK_ALIGNMENT, 1);CHECKGLERROR
+		qglPixelStorei(GL_PACK_ALIGNMENT, 1);CHECKGLERROR
+	}
 	texturemempool = Mem_AllocPool("texture management", 0, NULL);
 	Mem_ExpandableArray_NewArray(&texturearray, texturemempool, sizeof(gltexture_t), 512);
 }
@@ -728,7 +745,7 @@ void R_Textures_Frame (void)
 	}
 
 #ifdef GL_TEXTURE_MAX_ANISOTROPY_EXT
-	if (old_aniso != gl_texture_anisotropy.integer)
+	if (vid.renderpath != RENDERPATH_SDLGPU && old_aniso != gl_texture_anisotropy.integer)
 	{
 		gltexture_t *glt;
 		gltexturepool_t *pool;
@@ -780,6 +797,9 @@ static void GL_SetupTextureParameters(int flags, textype_t textype, int texturet
 {
 	int textureenum = gltexturetypeenums[texturetype];
 	int wrapmode = (flags & TEXF_CLAMP) ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return;
 
 	CHECKGLERROR
 
@@ -887,6 +907,15 @@ static void R_UploadPartialTexture(gltexture_t *glt, const unsigned char *data, 
 	if (glt->inputwidth != glt->tilewidth || glt->inputheight != glt->tileheight || glt->tiledepth != 1)
 		Sys_Error("R_UploadPartialTexture \"%s\": partial update not supported with stretched or special textures", glt->identifier);
 
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		size_t bpp = (glt->textype->textype == TEXTYPE_ALPHA) ? 1 : (size_t)glt->bytesperpixel;
+		SDLGPU_UploadTexture2DMip(glt->texnum, 0, fragx, fragy, fragwidth, fragheight, data, (size_t)fragwidth * (size_t)fragheight * bpp, glt->textype->textype);
+#endif
+		return;
+	}
+
 	// update a portion of the image
 	CHECKGLERROR
 	// we need to restore the texture binding after finishing the upload
@@ -965,6 +994,43 @@ static void R_UploadFullTexture(gltexture_t *glt, const unsigned char *data)
 	}
 
 	// do the appropriate upload type...
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		if (glt->texturetype == GLTEXTURETYPE_2D)
+		{
+			size_t bpp = (glt->textype->textype == TEXTYPE_ALPHA) ? 1 : (size_t)glt->bytesperpixel;
+			int num_mips = 1;
+			if (glt->flags & TEXF_MIPMAP)
+			{
+				int mw = width, mh = height;
+				while (mw > 1 || mh > 1)
+				{
+					if (mw > 1) mw >>= 1;
+					if (mh > 1) mh >>= 1;
+					num_mips++;
+				}
+			}
+			if (!glt->texnum)
+				glt->texnum = SDLGPU_CreateTexture2D(width, height, num_mips, glt->textype->textype, glt->flags);
+			if (glt->texnum && prevbuffer)
+			{
+				SDLGPU_UploadTexture2DMip(glt->texnum, mip++, 0, 0, width, height, prevbuffer, (size_t)width * (size_t)height * bpp, glt->textype->textype);
+				if ((glt->flags & TEXF_MIPMAP) && bpp == 4)
+				{
+					while (width > 1 || height > 1 || depth > 1)
+					{
+						R_MakeResizeBufferBigger(width * height * depth * glt->sides * glt->bytesperpixel);
+						Image_MipReduce32(prevbuffer, resizebuffer, &width, &height, &depth, 1, 1, 1);
+						prevbuffer = resizebuffer;
+						SDLGPU_UploadTexture2DMip(glt->texnum, mip++, 0, 0, width, height, prevbuffer, (size_t)width * (size_t)height * bpp, glt->textype->textype);
+					}
+				}
+			}
+		}
+#endif
+		return;
+	}
 	if (glt->texnum) // not renderbuffers
 	{
 		CHECKGLERROR
@@ -1266,8 +1332,11 @@ static rtexture_t *R_SetupTexture(rtexturepool_t *rtexturepool, const char *iden
 
 	// upload the texture
 	// data may be NULL (blank texture for dynamic rendering)
-	CHECKGLERROR
-	qglGenTextures(1, (GLuint *)&glt->texnum);CHECKGLERROR
+	if (vid.renderpath != RENDERPATH_SDLGPU)
+	{
+		CHECKGLERROR
+		qglGenTextures(1, (GLuint *)&glt->texnum);CHECKGLERROR
+	}
 
 	R_UploadFullTexture(glt, data);
 	if ((glt->flags & TEXF_ALLOWUPDATES) && gl_nopartialtextureupdates.integer)
@@ -1347,12 +1416,15 @@ rtexture_t *R_LoadTextureRenderBuffer(rtexturepool_t *rtexturepool, const char *
 
 	// upload the texture
 	// data may be NULL (blank texture for dynamic rendering)
-	CHECKGLERROR
-	qglGenRenderbuffers(1, (GLuint *)&glt->renderbuffernum);CHECKGLERROR
-	qglBindRenderbuffer(GL_RENDERBUFFER, glt->renderbuffernum);CHECKGLERROR
-	qglRenderbufferStorage(GL_RENDERBUFFER, glt->glinternalformat, glt->tilewidth, glt->tileheight);CHECKGLERROR
-	// note we can query the renderbuffer for info with glGetRenderbufferParameteriv for GL_WIDTH, GL_HEIGHt, GL_RED_SIZE, GL_GREEN_SIZE, GL_BLUE_SIZE, GL_GL_ALPHA_SIZE, GL_DEPTH_SIZE, GL_STENCIL_SIZE, GL_INTERNAL_FORMAT
-	qglBindRenderbuffer(GL_RENDERBUFFER, 0);CHECKGLERROR
+	if (vid.renderpath != RENDERPATH_SDLGPU)
+	{
+		CHECKGLERROR
+		qglGenRenderbuffers(1, (GLuint *)&glt->renderbuffernum);CHECKGLERROR
+		qglBindRenderbuffer(GL_RENDERBUFFER, glt->renderbuffernum);CHECKGLERROR
+		qglRenderbufferStorage(GL_RENDERBUFFER, glt->glinternalformat, glt->tilewidth, glt->tileheight);CHECKGLERROR
+		// note we can query the renderbuffer for info with glGetRenderbufferParameteriv for GL_WIDTH, GL_HEIGHt, GL_RED_SIZE, GL_GREEN_SIZE, GL_BLUE_SIZE, GL_GL_ALPHA_SIZE, GL_DEPTH_SIZE, GL_STENCIL_SIZE, GL_INTERNAL_FORMAT
+		qglBindRenderbuffer(GL_RENDERBUFFER, 0);CHECKGLERROR
+	}
 	return (rtexture_t *)glt;
 }
 
@@ -1379,6 +1451,8 @@ int R_SaveTextureDDSFile(rtexture_t *rt, const char *filename, qboolean skipunco
 	const char *ddsfourcc;
 	if (!rt)
 		return -1; // NULL pointer
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+		return -1;
 	if (!strcmp(gl_version, "2.0.5885 WinXP Release"))
 		return -2; // broken driver - crashes on reading internal format
 	if (!qglGetTexLevelParameteriv)
@@ -2134,6 +2208,45 @@ rtexture_t *R_LoadTextureDDSFile(rtexturepool_t *rtexturepool, const char *filen
 	CL_KeepaliveMessage(false);
 
 	// create the texture object
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+#ifdef DP_SDL3
+		int total_mips = 0;
+		int tmp_w = mipwidth, tmp_h = mipheight;
+		unsigned char *tmp_p = mippixels;
+		for (mip = 0; mip <= dds_miplevels; mip++)
+		{
+			int sz = bytesperblock ? ((tmp_w+3)/4)*((tmp_h+3)/4)*bytesperblock : tmp_w*tmp_h*bytesperpixel;
+			if (tmp_p + sz > mippixels_start + mipsize_total)
+				break;
+			total_mips++;
+			tmp_p += sz;
+			if (tmp_w <= 1 && tmp_h <= 1)
+				break;
+			if (tmp_w > 1) tmp_w >>= 1;
+			if (tmp_h > 1) tmp_h >>= 1;
+		}
+		if (total_mips < 1)
+			total_mips = 1;
+		glt->texnum = SDLGPU_CreateTexture2D(glt->tilewidth, glt->tileheight, total_mips, glt->textype->textype, glt->flags);
+		for (mip = 0; mip < total_mips; mip++)
+		{
+			mipsize = bytesperblock ? ((mipwidth+3)/4)*((mipheight+3)/4)*bytesperblock : mipwidth*mipheight*bytesperpixel;
+			if (mippixels + mipsize > mippixels_start + mipsize_total)
+				break;
+			SDLGPU_UploadTexture2DMip(glt->texnum, mip, 0, 0, mipwidth, mipheight, mippixels, (size_t)mipsize, glt->textype->textype);
+			mippixels += mipsize;
+			if (mipwidth <= 1 && mipheight <= 1)
+				break;
+			if (mipwidth > 1) mipwidth >>= 1;
+			if (mipheight > 1) mipheight >>= 1;
+		}
+#endif
+		Mem_Free(dds);
+		if (force_swdecode)
+			Mem_Free((unsigned char *) mippixels_start);
+		return (rtexture_t *)glt;
+	}
 	CHECKGLERROR
 	GL_ActiveTexture(0);
 	oldbindtexnum = R_Mesh_TexBound(0, gltexturetypeenums[glt->texturetype]);

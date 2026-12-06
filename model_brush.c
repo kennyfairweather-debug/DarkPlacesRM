@@ -6342,6 +6342,7 @@ static void Mod_Q3BSP_LightPoint(dp_model_t *model, const vec3_t p, vec3_t ambie
 	{
 	case RENDERPATH_GL20:
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		// LordHavoc: FIXME: is this true?
 		stylescale = 1; // added while render
 		break;

@@ -2851,7 +2851,7 @@ void CL_UpdateScreen(void)
 	SCR_SetUpToDrawConsole();
 
 #ifndef USE_GLES2
-	if (qglDrawBuffer)
+	if (vid.renderpath != RENDERPATH_SDLGPU && qglDrawBuffer)
 	{
 		CHECKGLERROR
 		qglDrawBuffer(GL_BACK);CHECKGLERROR

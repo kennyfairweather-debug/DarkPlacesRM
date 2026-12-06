@@ -2013,6 +2013,7 @@ void DrawQ_LineLoop (drawqueuemesh_t *mesh, int flags)
 #endif
 		break;
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		//Con_DPrintf("FIXME GLES2 %s:%i %s\n", __FILE__, __LINE__, __FUNCTION__);
 		return;
 	}
@@ -2047,6 +2048,7 @@ void DrawQ_Line (float width, float x1, float y1, float x2, float y2, float r, f
 #endif
 		break;
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		//Con_DPrintf("FIXME GLES2 %s:%i %s\n", __FILE__, __LINE__, __FUNCTION__);
 		return;
 	}
@@ -2075,6 +2077,7 @@ void DrawQ_Lines (float width, int numlines, int flags, qboolean hasalpha)
 		CHECKGLERROR
 		break;
 	case RENDERPATH_GLES2:
+	case RENDERPATH_SDLGPU:
 		//Con_DPrintf("FIXME GLES2 %s:%i %s\n", __FILE__, __LINE__, __FUNCTION__);
 		return;
 	}
@@ -2125,6 +2128,7 @@ void R_DrawGamma(void)
 		break;
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
+	case RENDERPATH_SDLGPU:
 		if (vid_usinghwgamma)
 			return;
 		break;
