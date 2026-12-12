@@ -25,15 +25,28 @@ typedef struct sdlgpu_surface_params_s
 	float fog_color[4];       // rgb = fogcolor, a = has_fog
 	float eye_pos[4];
 	float fog_params[4];      // x = fograngerecip, y = has_fog
+	float spec_params[4];     // x = specular_scale, y = specular_power, z = has_normal, w = has_gloss
+	float deluxe_params[4];   // x = has_deluxe, y = deluxe_modelspace, z = glow_hdr_boost, w = unused
 	float texmatrix[16];
 	int tex_color;
 	int tex_lightmap;
 	int tex_glow;
 	int tex_pants;
 	int tex_shirt;
+	int tex_normal;
+	int tex_gloss;
+	int tex_deluxe;
 } sdlgpu_surface_params_t;
 
 extern cvar_t vid_sdlgpu;
+extern cvar_t vid_sdlgpu_hidpi;
+extern cvar_t r_sdlgpu_msaa;
+extern cvar_t r_sdlgpu_bloom;
+extern cvar_t r_sdlgpu_bloom_intensity;
+extern cvar_t r_sdlgpu_bloom_threshold;
+extern cvar_t r_sdlgpu_tonemap;
+
+void SDLGPU_RegisterCvars(void);
 
 // Device & swapchain lifecycle (called from vid_sdl.c)
 qboolean SDLGPU_Init(void *sdl_window, int width, int height, qboolean vsync);
@@ -42,8 +55,9 @@ void SDLGPU_Resize(int width, int height);
 void SDLGPU_SetVSync(qboolean vsync);
 const char *SDLGPU_GetDriverName(void);
 
-// Frame lifecycle (called from gl_backend.c / vid_sdl.c)
+// Frame lifecycle (called from gl_backend.c / vid_sdl.c / gl_rmain.c)
 void SDLGPU_BeginFrame(void);
+void SDLGPU_End3DScene(void);
 void SDLGPU_EndFrameAndPresent(void);
 void SDLGPU_Flush(void);
 void SDLGPU_ReadPixelsBGRA(int x, int y, int width, int height, unsigned char *outpixels);

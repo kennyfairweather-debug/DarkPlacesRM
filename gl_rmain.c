@@ -2324,6 +2324,28 @@ void R_SetupShader_Surface(const vec3_t lightcolorbase, qboolean modellighting, 
 			sp.eye_pos[1] = rsurface.localvieworigin[1];
 			sp.eye_pos[2] = rsurface.localvieworigin[2];
 			sp.eye_pos[3] = 1.0f;
+
+			// Normal mapping, gloss/specular, and Q3BSP deluxemapping
+			if (rsurface.texture->nmaptexture && rsurface.texture->nmaptexture != r_texture_blanknormalmap)
+			{
+				sp.tex_normal = R_GetTexture(rsurface.texture->nmaptexture);
+				sp.spec_params[2] = 1.0f;
+			}
+			if (rsurface.texture->glosstexture && r_shadow_gloss.integer > 0)
+			{
+				sp.tex_gloss = R_GetTexture(rsurface.texture->glosstexture);
+				sp.spec_params[3] = 1.0f;
+			}
+			if (rsurface.deluxemaptexture && rsurface.deluxemaptexture != r_texture_blanknormalmap && r_glsl_deluxemapping.integer >= 1)
+			{
+				sp.tex_deluxe = R_GetTexture(rsurface.deluxemaptexture);
+				sp.deluxe_params[0] = 1.0f;
+				sp.deluxe_params[1] = (r_refdef.scene.worldmodel && r_refdef.scene.worldmodel->brushq3.deluxemapping_modelspace) ? 1.0f : 0.0f;
+			}
+			sp.spec_params[0] = (r_shadow_gloss.integer > 0) ? (specularscale * r_refdef.view.colorscale * 0.75f) : 0.0f;
+			sp.spec_params[1] = bound(4.0f, rsurface.texture->specularpower * (r_shadow_glossexact.integer ? 0.25f : 1.0f), 128.0f);
+			sp.deluxe_params[2] = max(1.0f, r_hdr_glowintensity.value * 1.4f);
+
 			Matrix4x4_ToArrayFloatGL(&rsurface.texture->currenttexmatrix, sp.texmatrix);
 
 			SDLGPU_SetupSurface(&sp);
@@ -3313,8 +3335,8 @@ static void gl_main_start(void)
 		Cvar_SetValueQuick(&r_textureunits, vid.texunits);
 		Cvar_SetValueQuick(&gl_combine, 1);
 		Cvar_SetValueQuick(&r_glsl, 1);
-		r_loadnormalmap = false;
-		r_loadgloss = false;
+		r_loadnormalmap = r_extra_texture_effects.integer;
+		r_loadgloss = r_extra_texture_effects.integer;
 		r_loadfog = false;
 		break;
 	}
@@ -5990,6 +6012,10 @@ static void R_BlendView(int fbo, rtexture_t *depthtexture, rtexture_t *colortext
 	case RENDERPATH_GL11:
 	case RENDERPATH_GL13:
 	case RENDERPATH_SDLGPU:
+#ifdef DP_SDL3
+		if (vid.renderpath == RENDERPATH_SDLGPU)
+			SDLGPU_End3DScene();
+#endif
 		if (r_refdef.viewblend[3] >= (1.0f / 256.0f))
 		{
 			// apply a color tint to the whole view

@@ -6,10 +6,27 @@
 #include "r_sdlgpu_shaders.h"
 
 cvar_t vid_sdlgpu = {CVAR_SAVE, "vid_sdlgpu", "1", "use SDL3 SDL_GPU native renderer (Metal/Vulkan/D3D12) instead of OpenGL"};
+cvar_t vid_sdlgpu_hidpi = {CVAR_SAVE, "vid_sdlgpu_hidpi", "1", "enable Retina / HiDPI native pixel density for SDL_GPU window"};
+cvar_t r_sdlgpu_msaa = {CVAR_SAVE, "r_sdlgpu_msaa", "4", "hardware MSAA sample count for SDL_GPU 3D rendering (1, 2, or 4)"};
+cvar_t r_sdlgpu_bloom = {CVAR_SAVE, "r_sdlgpu_bloom", "1", "enable native HDR bloom post-processing in SDL_GPU"};
+cvar_t r_sdlgpu_bloom_intensity = {CVAR_SAVE, "r_sdlgpu_bloom_intensity", "0.35", "bloom intensity multiplier in SDL_GPU"};
+cvar_t r_sdlgpu_bloom_threshold = {CVAR_SAVE, "r_sdlgpu_bloom_threshold", "0.85", "HDR luminance threshold for bloom in SDL_GPU"};
+cvar_t r_sdlgpu_tonemap = {CVAR_SAVE, "r_sdlgpu_tonemap", "1", "enable ACES filmic tonemapping for HDR 3D rendering in SDL_GPU"};
+
+void SDLGPU_RegisterCvars(void)
+{
+	Cvar_RegisterVariable(&vid_sdlgpu);
+	Cvar_RegisterVariable(&vid_sdlgpu_hidpi);
+	Cvar_RegisterVariable(&r_sdlgpu_msaa);
+	Cvar_RegisterVariable(&r_sdlgpu_bloom);
+	Cvar_RegisterVariable(&r_sdlgpu_bloom_intensity);
+	Cvar_RegisterVariable(&r_sdlgpu_bloom_threshold);
+	Cvar_RegisterVariable(&r_sdlgpu_tonemap);
+}
 
 #define MAX_SDLGPU_TEXTURES 8192
 #define MAX_SDLGPU_SAMPLERS 16
-#define MAX_SDLGPU_PSOS     256
+#define MAX_SDLGPU_PSOS     512
 #define SDLGPU_VBUF_SIZE    (16 * 1024 * 1024)
 #define SDLGPU_IBUF_SIZE    (4 * 1024 * 1024)
 
@@ -52,6 +69,8 @@ typedef struct sdlgpu_surface_frag_u_s
 	float light_dir_mode[4];
 	float light_color[4];
 	float fog_color[4];
+	float spec_params[4];
+	float deluxe_params[4];
 } sdlgpu_surface_frag_u_t;
 
 typedef struct sdlgpu_depth_vert_u_s
@@ -85,6 +104,7 @@ typedef struct sdlgpu_pso_key_s
 	Uint8 color_mask;
 	Uint8 poly_offset;
 	Uint8 stream_layout; // 0 = interleaved dynamic, 0x10|mask = 5-stream static VBOs
+	Uint8 target_mode;   // 0 = swapchain (1x), 1 = HDR 16f (MSAA)
 } sdlgpu_pso_key_t;
 
 typedef struct sdlgpu_pso_entry_s
@@ -95,8 +115,9 @@ typedef struct sdlgpu_pso_entry_s
 
 typedef enum sdlgpu_cmd_type_e
 {
-	SDLGPU_CMD_CLEAR = 0,
-	SDLGPU_CMD_DRAW  = 1
+	SDLGPU_CMD_CLEAR       = 0,
+	SDLGPU_CMD_DRAW        = 1,
+	SDLGPU_CMD_POSTPROCESS = 2
 } sdlgpu_cmd_type_t;
 
 typedef struct sdlgpu_cmd_s
@@ -123,7 +144,7 @@ typedef struct sdlgpu_cmd_s
 	SDL_GPUBuffer *static_ib;
 	Uint32 static_ib_offset;
 	// Textures (slot indices into sdlgpu_textures)
-	int tex_slots[5];
+	int tex_slots[8];
 	// Uniform payloads
 	union {
 		struct {
@@ -147,9 +168,30 @@ typedef struct sdlgpu_state_s
 	SDL_GPUDevice *device;
 	SDL_GPUTextureFormat swapchain_format;
 	SDL_GPUTextureFormat depth_format;
+	SDL_GPUTextureFormat hdr_format;
 	SDL_GPUTexture *depth_texture;
 	Uint32 depth_width;
 	Uint32 depth_height;
+
+	// 3D HDR + MSAA + Bloom offscreen targets
+	SDL_GPUTexture *hdr_msaa_tex;
+	SDL_GPUTexture *hdr_resolve_tex;
+	SDL_GPUTexture *hdr_depth_tex;
+	SDL_GPUTexture *bloom_tex[2];
+	Uint32 hdr_width;
+	Uint32 hdr_height;
+	Uint32 bloom_width;
+	Uint32 bloom_height;
+	SDL_GPUSampleCount hdr_alloc_samples;
+
+	// Post-process shaders & pipelines
+	SDL_GPUShader *post_vert_shader;
+	SDL_GPUShader *post_bright_frag;
+	SDL_GPUShader *post_blur_frag;
+	SDL_GPUShader *post_composite_frag;
+	SDL_GPUGraphicsPipeline *pso_bloom_bright;
+	SDL_GPUGraphicsPipeline *pso_bloom_blur;
+	SDL_GPUGraphicsPipeline *pso_composite;
 	int window_width;
 	int window_height;
 	qboolean vsync;
@@ -411,14 +453,14 @@ static SDL_GPUGraphicsPipeline *SDLGPU_GetOrCreatePSO(const sdlgpu_pso_key_t *ke
 		pinfo.rasterizer_state.depth_bias_slope_factor = -1.0f;
 	}
 
-	pinfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	pinfo.multisample_state.sample_count = (key->target_mode == 1) ? gpu.hdr_alloc_samples : SDL_GPU_SAMPLECOUNT_1;
 
 	pinfo.depth_stencil_state.enable_depth_test = (key->depth_test != 0);
 	pinfo.depth_stencil_state.enable_depth_write = (key->depth_write != 0);
 	pinfo.depth_stencil_state.compare_op = (SDL_GPUCompareOp)key->depth_func;
 
 	memset(&cdesc, 0, sizeof(cdesc));
-	cdesc.format = gpu.swapchain_format;
+	cdesc.format = (key->target_mode == 1) ? gpu.hdr_format : gpu.swapchain_format;
 	cdesc.blend_state.enable_blend = (key->blend_enable != 0);
 	cdesc.blend_state.src_color_blendfactor = (SDL_GPUBlendFactor)key->blend_src;
 	cdesc.blend_state.dst_color_blendfactor = (SDL_GPUBlendFactor)key->blend_dst;
@@ -448,6 +490,148 @@ static SDL_GPUGraphicsPipeline *SDLGPU_GetOrCreatePSO(const sdlgpu_pso_key_t *ke
 		gpu.num_psos++;
 	}
 	return pipeline;
+}
+
+static SDL_GPUSampleCount SDLGPU_ChooseSampleCount(void)
+{
+	int want = r_sdlgpu_msaa.integer;
+	if (want >= 4 &&
+		SDL_GPUTextureSupportsSampleCount(gpu.device, gpu.hdr_format, SDL_GPU_SAMPLECOUNT_4) &&
+		SDL_GPUTextureSupportsSampleCount(gpu.device, gpu.depth_format, SDL_GPU_SAMPLECOUNT_4))
+		return SDL_GPU_SAMPLECOUNT_4;
+	if (want >= 2 &&
+		SDL_GPUTextureSupportsSampleCount(gpu.device, gpu.hdr_format, SDL_GPU_SAMPLECOUNT_2) &&
+		SDL_GPUTextureSupportsSampleCount(gpu.device, gpu.depth_format, SDL_GPU_SAMPLECOUNT_2))
+		return SDL_GPU_SAMPLECOUNT_2;
+	return SDL_GPU_SAMPLECOUNT_1;
+}
+
+static void SDLGPU_ReleaseHDRTargets(void)
+{
+	if (!gpu.device)
+		return;
+	if (gpu.hdr_msaa_tex)    { SDL_ReleaseGPUTexture(gpu.device, gpu.hdr_msaa_tex);    gpu.hdr_msaa_tex = NULL; }
+	if (gpu.hdr_resolve_tex) { SDL_ReleaseGPUTexture(gpu.device, gpu.hdr_resolve_tex); gpu.hdr_resolve_tex = NULL; }
+	if (gpu.hdr_depth_tex)   { SDL_ReleaseGPUTexture(gpu.device, gpu.hdr_depth_tex);   gpu.hdr_depth_tex = NULL; }
+	if (gpu.bloom_tex[0])    { SDL_ReleaseGPUTexture(gpu.device, gpu.bloom_tex[0]);    gpu.bloom_tex[0] = NULL; }
+	if (gpu.bloom_tex[1])    { SDL_ReleaseGPUTexture(gpu.device, gpu.bloom_tex[1]);    gpu.bloom_tex[1] = NULL; }
+	gpu.hdr_width = 0;
+	gpu.hdr_height = 0;
+	gpu.bloom_width = 0;
+	gpu.bloom_height = 0;
+}
+
+static qboolean SDLGPU_EnsureHDRTargets(Uint32 w, Uint32 h)
+{
+	SDL_GPUSampleCount want_samples;
+	SDL_GPUTextureCreateInfo tinfo;
+	Uint32 bw, bh;
+
+	if (w == 0 || h == 0 || !gpu.pso_composite)
+		return false;
+
+	want_samples = SDLGPU_ChooseSampleCount();
+	if (gpu.hdr_resolve_tex && gpu.hdr_depth_tex &&
+		gpu.hdr_width == w && gpu.hdr_height == h &&
+		gpu.hdr_alloc_samples == want_samples)
+		return true;
+
+	// If MSAA sample count changed live, drop cached 3D HDR PSOs so they rebuild with the new sample count
+	if (gpu.hdr_alloc_samples != want_samples)
+	{
+		int i, dst = 0;
+		for (i = 0; i < gpu.num_psos; i++)
+		{
+			if (gpu.psos[i].key.target_mode == 1)
+			{
+				if (gpu.psos[i].pipeline)
+					SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.psos[i].pipeline);
+			}
+			else
+			{
+				if (dst != i)
+					gpu.psos[dst] = gpu.psos[i];
+				dst++;
+			}
+		}
+		gpu.num_psos = dst;
+	}
+
+	SDLGPU_ReleaseHDRTargets();
+
+	memset(&tinfo, 0, sizeof(tinfo));
+	tinfo.type = SDL_GPU_TEXTURETYPE_2D;
+	tinfo.format = gpu.hdr_format;
+	tinfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+	tinfo.width = w;
+	tinfo.height = h;
+	tinfo.layer_count_or_depth = 1;
+	tinfo.num_levels = 1;
+	tinfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	gpu.hdr_resolve_tex = SDL_CreateGPUTexture(gpu.device, &tinfo);
+
+	if (want_samples != SDL_GPU_SAMPLECOUNT_1)
+	{
+		tinfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+		tinfo.sample_count = want_samples;
+		gpu.hdr_msaa_tex = SDL_CreateGPUTexture(gpu.device, &tinfo);
+	}
+
+	tinfo.format = gpu.depth_format;
+	tinfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+	tinfo.sample_count = want_samples;
+	gpu.hdr_depth_tex = SDL_CreateGPUTexture(gpu.device, &tinfo);
+
+	bw = (w >= 4) ? (w / 4) : 1;
+	bh = (h >= 4) ? (h / 4) : 1;
+	tinfo.format = gpu.hdr_format;
+	tinfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+	tinfo.width = bw;
+	tinfo.height = bh;
+	tinfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	gpu.bloom_tex[0] = SDL_CreateGPUTexture(gpu.device, &tinfo);
+	gpu.bloom_tex[1] = SDL_CreateGPUTexture(gpu.device, &tinfo);
+
+	if (!gpu.hdr_resolve_tex || !gpu.hdr_depth_tex || !gpu.bloom_tex[0] || !gpu.bloom_tex[1] ||
+		(want_samples != SDL_GPU_SAMPLECOUNT_1 && !gpu.hdr_msaa_tex))
+	{
+		SDLGPU_ReleaseHDRTargets();
+		return false;
+	}
+
+	gpu.hdr_width = w;
+	gpu.hdr_height = h;
+	gpu.bloom_width = bw;
+	gpu.bloom_height = bh;
+	gpu.hdr_alloc_samples = want_samples;
+	return true;
+}
+
+static SDL_GPUGraphicsPipeline *SDLGPU_CreatePostPSO(SDL_GPUShader *frag, SDL_GPUTextureFormat target_fmt)
+{
+	SDL_GPUGraphicsPipelineCreateInfo pinfo;
+	SDL_GPUColorTargetDescription cdesc;
+
+	memset(&pinfo, 0, sizeof(pinfo));
+	pinfo.vertex_shader = gpu.post_vert_shader;
+	pinfo.fragment_shader = frag;
+	pinfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+	pinfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+	pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+	pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+	pinfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+	memset(&cdesc, 0, sizeof(cdesc));
+	cdesc.format = target_fmt;
+	cdesc.blend_state.enable_blend = false;
+	cdesc.blend_state.enable_color_write_mask = true;
+	cdesc.blend_state.color_write_mask = SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
+
+	pinfo.target_info.color_target_descriptions = &cdesc;
+	pinfo.target_info.num_color_targets = 1;
+	pinfo.target_info.has_depth_stencil_target = false;
+
+	return SDL_CreateGPUGraphicsPipeline(gpu.device, &pinfo);
 }
 
 static void SDLGPU_InitSamplers(void)
@@ -509,6 +693,11 @@ qboolean SDLGPU_Init(void *sdl_window, int width, int height, qboolean vsync)
 	SDLGPU_SetVSync(vsync);
 
 	gpu.swapchain_format = SDL_GetGPUSwapchainTextureFormat(gpu.device, gpu.window);
+	if (SDL_GPUTextureSupportsFormat(gpu.device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))
+		gpu.hdr_format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+	else
+		gpu.hdr_format = gpu.swapchain_format;
+
 	if (SDL_GPUTextureSupportsFormat(gpu.device, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
 		gpu.depth_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
 	else if (SDL_GPUTextureSupportsFormat(gpu.device, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
@@ -520,7 +709,7 @@ qboolean SDLGPU_Init(void *sdl_window, int width, int height, qboolean vsync)
 	gpu.vert_shaders[SDLGPU_SHADER_GENERIC] = SDLGPU_CompileMSL(sdlgpu_msl_generic_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
 	gpu.frag_shaders[SDLGPU_SHADER_GENERIC] = SDLGPU_CompileMSL(sdlgpu_msl_generic_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
 	gpu.vert_shaders[SDLGPU_SHADER_SURFACE] = SDLGPU_CompileMSL(sdlgpu_msl_surface_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
-	gpu.frag_shaders[SDLGPU_SHADER_SURFACE] = SDLGPU_CompileMSL(sdlgpu_msl_surface_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1);
+	gpu.frag_shaders[SDLGPU_SHADER_SURFACE] = SDLGPU_CompileMSL(sdlgpu_msl_surface_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 8, 1);
 	gpu.vert_shaders[SDLGPU_SHADER_DEPTH]   = SDLGPU_CompileMSL(sdlgpu_msl_depth_vert,   SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
 	gpu.frag_shaders[SDLGPU_SHADER_DEPTH]   = SDLGPU_CompileMSL(sdlgpu_msl_depth_frag,   SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
 
@@ -531,6 +720,18 @@ qboolean SDLGPU_Init(void *sdl_window, int width, int height, qboolean vsync)
 		Con_Printf("SDLGPU: Shader compilation failed\n");
 		SDLGPU_Shutdown();
 		return false;
+	}
+
+	// Compile post-processing shaders & pipelines (HDR Bloom + ACES Tonemapping)
+	gpu.post_vert_shader    = SDLGPU_CompileMSL(sdlgpu_msl_post_vert,          SDL_GPU_SHADERSTAGE_VERTEX,   0, 0);
+	gpu.post_bright_frag    = SDLGPU_CompileMSL(sdlgpu_msl_bloom_bright_frag,  SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+	gpu.post_blur_frag      = SDLGPU_CompileMSL(sdlgpu_msl_bloom_blur_frag,    SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+	gpu.post_composite_frag = SDLGPU_CompileMSL(sdlgpu_msl_composite_frag,     SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1);
+	if (gpu.post_vert_shader && gpu.post_bright_frag && gpu.post_blur_frag && gpu.post_composite_frag)
+	{
+		gpu.pso_bloom_bright = SDLGPU_CreatePostPSO(gpu.post_bright_frag,    gpu.hdr_format);
+		gpu.pso_bloom_blur   = SDLGPU_CreatePostPSO(gpu.post_blur_frag,      gpu.hdr_format);
+		gpu.pso_composite    = SDLGPU_CreatePostPSO(gpu.post_composite_frag, gpu.swapchain_format);
 	}
 
 	SDLGPU_InitSamplers();
@@ -635,6 +836,15 @@ void SDLGPU_Shutdown(void)
 			if (gpu.frag_shaders[i])
 				SDL_ReleaseGPUShader(gpu.device, gpu.frag_shaders[i]);
 		}
+
+		if (gpu.pso_bloom_bright)    SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.pso_bloom_bright);
+		if (gpu.pso_bloom_blur)      SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.pso_bloom_blur);
+		if (gpu.pso_composite)       SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.pso_composite);
+		if (gpu.post_vert_shader)    SDL_ReleaseGPUShader(gpu.device, gpu.post_vert_shader);
+		if (gpu.post_bright_frag)    SDL_ReleaseGPUShader(gpu.device, gpu.post_bright_frag);
+		if (gpu.post_blur_frag)      SDL_ReleaseGPUShader(gpu.device, gpu.post_blur_frag);
+		if (gpu.post_composite_frag) SDL_ReleaseGPUShader(gpu.device, gpu.post_composite_frag);
+		SDLGPU_ReleaseHDRTargets();
 
 		if (gpu.vmap && gpu.vtransfer)
 		{
@@ -759,6 +969,15 @@ void SDLGPU_Clear(int mask, const float *colorvalue, float depthvalue, int stenc
 	}
 	cmd->clear_depth = depthvalue;
 	cmd->clear_stencil = stencilvalue;
+}
+
+void SDLGPU_End3DScene(void)
+{
+	sdlgpu_cmd_t *cmd;
+	if (!gpu.initialized || gpu.frame_presented || !gpu.pso_composite)
+		return;
+	cmd = SDLGPU_AllocCmd();
+	cmd->type = SDLGPU_CMD_POSTPROCESS;
 }
 
 void SDLGPU_SetViewport(int x, int y, int width, int height, float znear, float zfar)
@@ -1242,12 +1461,17 @@ finish_draw_cmd:
 		memcpy(cmd->u.surface.f.light_dir_mode, gpu.surface_params.light_dir_mode, sizeof(float[4]));
 		memcpy(cmd->u.surface.f.light_color, gpu.surface_params.light_color, sizeof(float[4]));
 		memcpy(cmd->u.surface.f.fog_color, gpu.surface_params.fog_color, sizeof(float[4]));
+		memcpy(cmd->u.surface.f.spec_params, gpu.surface_params.spec_params, sizeof(float[4]));
+		memcpy(cmd->u.surface.f.deluxe_params, gpu.surface_params.deluxe_params, sizeof(float[4]));
 
 		cmd->tex_slots[0] = (gpu.surface_params.tex_color > 0)    ? gpu.surface_params.tex_color    : gpu.white_texnum;
 		cmd->tex_slots[1] = (gpu.surface_params.tex_lightmap > 0) ? gpu.surface_params.tex_lightmap : gpu.white_texnum;
 		cmd->tex_slots[2] = (gpu.surface_params.tex_glow > 0)     ? gpu.surface_params.tex_glow     : gpu.white_texnum;
 		cmd->tex_slots[3] = (gpu.surface_params.tex_pants > 0)    ? gpu.surface_params.tex_pants    : gpu.white_texnum;
 		cmd->tex_slots[4] = (gpu.surface_params.tex_shirt > 0)    ? gpu.surface_params.tex_shirt    : gpu.white_texnum;
+		cmd->tex_slots[5] = (gpu.surface_params.tex_normal > 0)   ? gpu.surface_params.tex_normal   : gpu.white_texnum;
+		cmd->tex_slots[6] = (gpu.surface_params.tex_gloss > 0)    ? gpu.surface_params.tex_gloss    : gpu.white_texnum;
+		cmd->tex_slots[7] = (gpu.surface_params.tex_deluxe > 0)   ? gpu.surface_params.tex_deluxe   : gpu.white_texnum;
 	}
 	else
 	{
@@ -1320,6 +1544,9 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 	qboolean pass_has_drawn = false;
 	qboolean need_color_clear = true;
 	qboolean need_depth_clear = true;
+	qboolean has_postprocess = false;
+	qboolean in_hdr_3d = false;
+	qboolean did_composite = false;
 	float pending_clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 	float pending_clear_depth = 1.0f;
 	Uint8 pending_clear_stencil = 0;
@@ -1334,7 +1561,7 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 	Uint32 bound_ib_off = 0;
 	int bound_ib_type = -1; // 0 = 16-bit, 1 = 32-bit
 	int bound_tex_count = 0;
-	int bound_tex[5] = {-1, -1, -1, -1, -1};
+	int bound_tex[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
 	int i;
 
 	memset(&last_vp, 0, sizeof(last_vp));
@@ -1342,7 +1569,199 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 
 	for (i = 0; i < gpu.num_cmds; i++)
 	{
+		if (gpu.cmds[i].type == SDLGPU_CMD_POSTPROCESS)
+		{
+			has_postprocess = true;
+			break;
+		}
+	}
+	if (has_postprocess && SDLGPU_EnsureHDRTargets(target_w, target_h))
+		in_hdr_3d = true;
+
+	for (i = 0; i < gpu.num_cmds; i++)
+	{
 		sdlgpu_cmd_t *c = &gpu.cmds[i];
+		if (c->type == SDLGPU_CMD_POSTPROCESS)
+		{
+			qboolean bloom_on;
+			SDL_GPUColorTargetInfo pctarget;
+			SDL_GPUViewport pvp;
+			SDL_Rect psc;
+			SDL_GPUTextureSamplerBinding pbinds[2];
+			float pu[4];
+
+			if (!in_hdr_3d)
+				continue;
+
+			if (pass)
+			{
+				SDL_EndGPURenderPass(pass);
+				pass = NULL;
+			}
+			else if (need_color_clear)
+			{
+				SDL_GPUColorTargetInfo cclear;
+				memset(&cclear, 0, sizeof(cclear));
+				if (gpu.hdr_alloc_samples != SDL_GPU_SAMPLECOUNT_1)
+				{
+					cclear.texture = gpu.hdr_msaa_tex;
+					cclear.resolve_texture = gpu.hdr_resolve_tex;
+					cclear.store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE;
+				}
+				else
+				{
+					cclear.texture = gpu.hdr_resolve_tex;
+					cclear.store_op = SDL_GPU_STOREOP_STORE;
+				}
+				cclear.clear_color.r = pending_clear_color[0];
+				cclear.clear_color.g = pending_clear_color[1];
+				cclear.clear_color.b = pending_clear_color[2];
+				cclear.clear_color.a = pending_clear_color[3];
+				cclear.load_op = SDL_GPU_LOADOP_CLEAR;
+				pass = SDL_BeginGPURenderPass(cmdbuf, &cclear, 1, NULL);
+				if (pass)
+				{
+					SDL_EndGPURenderPass(pass);
+					pass = NULL;
+				}
+			}
+
+			bloom_on = (r_sdlgpu_bloom.integer != 0 &&
+				r_sdlgpu_bloom_intensity.value > 0.0f &&
+				gpu.pso_bloom_bright != NULL &&
+				gpu.pso_bloom_blur != NULL);
+
+			if (bloom_on)
+			{
+				SDL_GPURenderPass *bpass;
+
+				memset(&pvp, 0, sizeof(pvp));
+				pvp.x = 0.0f;
+				pvp.y = 0.0f;
+				pvp.w = (float)gpu.bloom_width;
+				pvp.h = (float)gpu.bloom_height;
+				pvp.min_depth = 0.0f;
+				pvp.max_depth = 1.0f;
+				psc.x = 0; psc.y = 0;
+				psc.w = (int)gpu.bloom_width;
+				psc.h = (int)gpu.bloom_height;
+
+				// 1. Bright-pass + 4x downsample (hdr_resolve_tex -> bloom_tex[0])
+				memset(&pctarget, 0, sizeof(pctarget));
+				pctarget.texture = gpu.bloom_tex[0];
+				pctarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
+				pctarget.store_op = SDL_GPU_STOREOP_STORE;
+				bpass = SDL_BeginGPURenderPass(cmdbuf, &pctarget, 1, NULL);
+				if (bpass)
+				{
+					SDL_BindGPUGraphicsPipeline(bpass, gpu.pso_bloom_bright);
+					SDL_SetGPUViewport(bpass, &pvp);
+					SDL_SetGPUScissor(bpass, &psc);
+					pbinds[0].texture = gpu.hdr_resolve_tex;
+					pbinds[0].sampler = gpu.samplers[3];
+					SDL_BindGPUFragmentSamplers(bpass, 0, &pbinds[0], 1);
+					pu[0] = 1.0f / (float)target_w;
+					pu[1] = 1.0f / (float)target_h;
+					pu[2] = r_sdlgpu_bloom_threshold.value;
+					pu[3] = 0.25f;
+					SDL_PushGPUFragmentUniformData(cmdbuf, 0, pu, sizeof(pu));
+					SDL_DrawGPUPrimitives(bpass, 3, 1, 0, 0);
+					SDL_EndGPURenderPass(bpass);
+				}
+
+				// 2. Horizontal Gaussian blur (bloom_tex[0] -> bloom_tex[1])
+				pctarget.texture = gpu.bloom_tex[1];
+				bpass = SDL_BeginGPURenderPass(cmdbuf, &pctarget, 1, NULL);
+				if (bpass)
+				{
+					SDL_BindGPUGraphicsPipeline(bpass, gpu.pso_bloom_blur);
+					SDL_SetGPUViewport(bpass, &pvp);
+					SDL_SetGPUScissor(bpass, &psc);
+					pbinds[0].texture = gpu.bloom_tex[0];
+					pbinds[0].sampler = gpu.samplers[3];
+					SDL_BindGPUFragmentSamplers(bpass, 0, &pbinds[0], 1);
+					pu[0] = 1.0f / (float)gpu.bloom_width;
+					pu[1] = 0.0f;
+					pu[2] = 0.0f;
+					pu[3] = 0.0f;
+					SDL_PushGPUFragmentUniformData(cmdbuf, 0, pu, sizeof(pu));
+					SDL_DrawGPUPrimitives(bpass, 3, 1, 0, 0);
+					SDL_EndGPURenderPass(bpass);
+				}
+
+				// 3. Vertical Gaussian blur (bloom_tex[1] -> bloom_tex[0])
+				pctarget.texture = gpu.bloom_tex[0];
+				bpass = SDL_BeginGPURenderPass(cmdbuf, &pctarget, 1, NULL);
+				if (bpass)
+				{
+					SDL_BindGPUGraphicsPipeline(bpass, gpu.pso_bloom_blur);
+					SDL_SetGPUViewport(bpass, &pvp);
+					SDL_SetGPUScissor(bpass, &psc);
+					pbinds[0].texture = gpu.bloom_tex[1];
+					pbinds[0].sampler = gpu.samplers[3];
+					SDL_BindGPUFragmentSamplers(bpass, 0, &pbinds[0], 1);
+					pu[0] = 0.0f;
+					pu[1] = 1.0f / (float)gpu.bloom_height;
+					pu[2] = 0.0f;
+					pu[3] = 0.0f;
+					SDL_PushGPUFragmentUniformData(cmdbuf, 0, pu, sizeof(pu));
+					SDL_DrawGPUPrimitives(bpass, 3, 1, 0, 0);
+					SDL_EndGPURenderPass(bpass);
+				}
+			}
+
+			// 4. Composite HDR scene + Bloom + ACES Filmic Tonemapping -> swapchain color_target
+			memset(&pctarget, 0, sizeof(pctarget));
+			pctarget.texture = color_target;
+			pctarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
+			pctarget.store_op = SDL_GPU_STOREOP_STORE;
+			{
+				SDL_GPURenderPass *cpass = SDL_BeginGPURenderPass(cmdbuf, &pctarget, 1, NULL);
+				if (cpass)
+				{
+					memset(&pvp, 0, sizeof(pvp));
+					pvp.x = 0.0f;
+					pvp.y = 0.0f;
+					pvp.w = (float)target_w;
+					pvp.h = (float)target_h;
+					pvp.min_depth = 0.0f;
+					pvp.max_depth = 1.0f;
+					psc.x = 0; psc.y = 0;
+					psc.w = (int)target_w;
+					psc.h = (int)target_h;
+					SDL_BindGPUGraphicsPipeline(cpass, gpu.pso_composite);
+					SDL_SetGPUViewport(cpass, &pvp);
+					SDL_SetGPUScissor(cpass, &psc);
+					pbinds[0].texture = gpu.hdr_resolve_tex;
+					pbinds[0].sampler = gpu.samplers[3];
+					pbinds[1].texture = gpu.bloom_tex[0];
+					pbinds[1].sampler = gpu.samplers[3];
+					SDL_BindGPUFragmentSamplers(cpass, 0, pbinds, 2);
+					pu[0] = bloom_on ? r_sdlgpu_bloom_intensity.value : 0.0f;
+					pu[1] = r_sdlgpu_tonemap.integer ? 1.0f : 0.0f;
+					pu[2] = 1.0f;
+					pu[3] = 0.0f;
+					SDL_PushGPUFragmentUniformData(cmdbuf, 0, pu, sizeof(pu));
+					SDL_DrawGPUPrimitives(cpass, 3, 1, 0, 0);
+					SDL_EndGPURenderPass(cpass);
+				}
+			}
+
+			in_hdr_3d = false;
+			did_composite = true;
+			bound_pso = NULL;
+			pass_has_drawn = false;
+			need_color_clear = false;
+			need_depth_clear = true;
+			vp_valid = false;
+			sc_valid = false;
+			bound_vb_mode = -1;
+			bound_ib = NULL;
+			bound_ib_type = -1;
+			bound_tex_count = 0;
+			continue;
+		}
+
 		if (c->type == SDLGPU_CMD_CLEAR)
 		{
 			if (pass && pass_has_drawn)
@@ -1383,16 +1802,33 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 			SDL_GPUDepthStencilTargetInfo dtarget;
 
 			memset(&ctarget, 0, sizeof(ctarget));
-			ctarget.texture = color_target;
+			if (in_hdr_3d)
+			{
+				if (gpu.hdr_alloc_samples != SDL_GPU_SAMPLECOUNT_1)
+				{
+					ctarget.texture = gpu.hdr_msaa_tex;
+					ctarget.resolve_texture = gpu.hdr_resolve_tex;
+					ctarget.store_op = SDL_GPU_STOREOP_RESOLVE_AND_STORE;
+				}
+				else
+				{
+					ctarget.texture = gpu.hdr_resolve_tex;
+					ctarget.store_op = SDL_GPU_STOREOP_STORE;
+				}
+			}
+			else
+			{
+				ctarget.texture = color_target;
+				ctarget.store_op = SDL_GPU_STOREOP_STORE;
+			}
 			ctarget.clear_color.r = pending_clear_color[0];
 			ctarget.clear_color.g = pending_clear_color[1];
 			ctarget.clear_color.b = pending_clear_color[2];
 			ctarget.clear_color.a = pending_clear_color[3];
 			ctarget.load_op = need_color_clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-			ctarget.store_op = SDL_GPU_STOREOP_STORE;
 
 			memset(&dtarget, 0, sizeof(dtarget));
-			dtarget.texture = depth_target;
+			dtarget.texture = in_hdr_3d ? gpu.hdr_depth_tex : depth_target;
 			dtarget.clear_depth = pending_clear_depth;
 			dtarget.clear_stencil = pending_clear_stencil;
 			dtarget.load_op = need_depth_clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
@@ -1413,13 +1849,16 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 		}
 
 		{
-			SDL_GPUGraphicsPipeline *pso = SDLGPU_GetOrCreatePSO(&c->pso_key);
+			sdlgpu_pso_key_t pso_key = c->pso_key;
+			SDL_GPUGraphicsPipeline *pso;
 			SDL_GPUViewport vp;
 			SDL_Rect sc;
 			int ib_type = c->use_index32 ? 1 : 0;
 			SDL_GPUBuffer *want_ib = c->static_ib ? c->static_ib : gpu.ibuf;
 			Uint32 want_ib_off = c->static_ib ? c->static_ib_offset : 0;
 
+			pso_key.target_mode = in_hdr_3d ? 1 : 0;
+			pso = SDLGPU_GetOrCreatePSO(&pso_key);
 			if (!pso)
 				continue;
 
@@ -1523,26 +1962,25 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 			{
 				SDL_PushGPUVertexUniformData(cmdbuf, 0, &c->u.surface.v, sizeof(c->u.surface.v));
 				SDL_PushGPUFragmentUniformData(cmdbuf, 0, &c->u.surface.f, sizeof(c->u.surface.f));
-				if (bound_tex_count != 5 ||
+				if (bound_tex_count != 8 ||
 					bound_tex[0] != c->tex_slots[0] ||
 					bound_tex[1] != c->tex_slots[1] ||
 					bound_tex[2] != c->tex_slots[2] ||
 					bound_tex[3] != c->tex_slots[3] ||
-					bound_tex[4] != c->tex_slots[4])
+					bound_tex[4] != c->tex_slots[4] ||
+					bound_tex[5] != c->tex_slots[5] ||
+					bound_tex[6] != c->tex_slots[6] ||
+					bound_tex[7] != c->tex_slots[7])
 				{
-					SDL_GPUTextureSamplerBinding binds[5];
-					binds[0] = SDLGPU_ResolveBinding(c->tex_slots[0]);
-					binds[1] = SDLGPU_ResolveBinding(c->tex_slots[1]);
-					binds[2] = SDLGPU_ResolveBinding(c->tex_slots[2]);
-					binds[3] = SDLGPU_ResolveBinding(c->tex_slots[3]);
-					binds[4] = SDLGPU_ResolveBinding(c->tex_slots[4]);
-					SDL_BindGPUFragmentSamplers(pass, 0, binds, 5);
-					bound_tex_count = 5;
-					bound_tex[0] = c->tex_slots[0];
-					bound_tex[1] = c->tex_slots[1];
-					bound_tex[2] = c->tex_slots[2];
-					bound_tex[3] = c->tex_slots[3];
-					bound_tex[4] = c->tex_slots[4];
+					SDL_GPUTextureSamplerBinding binds[8];
+					int k;
+					for (k = 0; k < 8; k++)
+					{
+						binds[k] = SDLGPU_ResolveBinding(c->tex_slots[k]);
+						bound_tex[k] = c->tex_slots[k];
+					}
+					SDL_BindGPUFragmentSamplers(pass, 0, binds, 8);
+					bound_tex_count = 8;
 				}
 			}
 			else
@@ -1555,7 +1993,7 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 		}
 	}
 
-	if (!pass)
+	if (!pass && !did_composite)
 	{
 		SDL_GPUColorTargetInfo ctarget;
 		memset(&ctarget, 0, sizeof(ctarget));

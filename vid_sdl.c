@@ -2099,7 +2099,7 @@ void VID_Init (void)
 #endif
 	Cvar_RegisterVariable(&vid_sdl_use_scancodes);
 #ifdef DP_SDL3
-	Cvar_RegisterVariable(&vid_sdlgpu);
+	SDLGPU_RegisterCvars();
 #endif
 #ifdef DP_SDL3
 	if (!SDL_Init(SDL_INIT_VIDEO))
@@ -2629,6 +2629,8 @@ static qboolean VID_InitModeSDLGPU(viddef_mode_t *mode)
 
 	if (vid_resizable.integer)
 		windowflags |= SDL_WINDOW_RESIZABLE;
+	if (vid_sdlgpu_hidpi.integer)
+		windowflags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
 
 	SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, vid_desktopfullscreen.integer ? "0" : "1");
 	VID_OutputVersion();
