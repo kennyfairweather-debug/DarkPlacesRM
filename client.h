@@ -1137,6 +1137,11 @@ typedef struct client_state_s
 	// simulated data (this is valid even if cl.movement is false)
 	vec3_t movement_origin;
 	vec3_t movement_velocity;
+	// smooth visual decay of small prediction corrections (Quake3/Source-style)
+	vec3_t movement_error_offset;
+	unsigned int movement_last_server_seq;
+	float movement_last_error;
+	double movement_last_error_time;
 	// whether the replay should allow a jump at the first sequence
 	qboolean movement_replay_canjump;
 

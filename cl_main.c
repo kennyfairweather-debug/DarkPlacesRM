@@ -1035,7 +1035,19 @@ static void CL_UpdateNetworkEntity(entity_t *e, int recursionlimit, qboolean int
 		interpolate = false;
 	if (e == cl.entities + cl.playerentity && cl.movement_predicted)
 	{
-		VectorCopy(cl.movement_origin, origin);
+		extern cvar_t cl_movement_error_smooth;
+		if (cl_movement_error_smooth.value > 0.0f && VectorLength2(cl.movement_error_offset) > 0.0025f)
+		{
+			float decay = (float)exp(-cl.realframetime / (double)cl_movement_error_smooth.value);
+			VectorScale(cl.movement_error_offset, decay, cl.movement_error_offset);
+			if (VectorLength2(cl.movement_error_offset) <= 0.0025f)
+				VectorClear(cl.movement_error_offset);
+		}
+		else
+		{
+			VectorClear(cl.movement_error_offset);
+		}
+		VectorAdd(cl.movement_origin, cl.movement_error_offset, origin);
 		VectorSet(angles, 0, cl.viewangles[1], 0);
 	}
 	else if (interpolate && e->persistent.lerpdeltatime > 0 && (lerp = (cl.time - e->persistent.lerpstarttime) / e->persistent.lerpdeltatime) < 1 + cl_lerpexcess.value)

@@ -993,9 +993,21 @@ lhnetsocket_t *LHNET_OpenSocket_Connectionless(lhnetaddress_t *address)
 							if (bindresult != -1)
 							{
 								int i = 1;
+								int bufsize = 512 * 1024;
 								// enable broadcast on this socket
 								setsockopt(lhnetsocket->inetsocket, SOL_SOCKET, SO_BROADCAST, (char *)&i, sizeof(i));
+								// enlarge UDP socket buffers to prevent kernel tail-drops during bursts
+								setsockopt(lhnetsocket->inetsocket, SOL_SOCKET, SO_RCVBUF, (char *)&bufsize, sizeof(bufsize));
+								setsockopt(lhnetsocket->inetsocket, SOL_SOCKET, SO_SNDBUF, (char *)&bufsize, sizeof(bufsize));
+#if defined(SO_NET_SERVICE_TYPE) && defined(NET_SERVICE_TYPE_VI)
+								{
+									// macOS WMM / interactive low-latency QoS class (reduces Wi-Fi bufferbloat jitter)
+									int service_type = NET_SERVICE_TYPE_VI;
+									setsockopt(lhnetsocket->inetsocket, SOL_SOCKET, SO_NET_SERVICE_TYPE, (char *)&service_type, sizeof(service_type));
+								}
+#endif
 #ifdef IP_TOS
+								if (address->addresstype == LHNETADDRESSTYPE_INET4)
 								{
 									// enable DSCP for ToS support
 									int tos = lhnet_default_dscp << 2;
@@ -1003,6 +1015,13 @@ lhnetsocket_t *LHNET_OpenSocket_Connectionless(lhnetaddress_t *address)
 									{
 										// Error in setsockopt - fine, we'll simply set no TOS then.
 									}
+								}
+#endif
+#if !defined(NOSUPPORTIPV6) && defined(IPV6_TCLASS)
+								if (address->addresstype == LHNETADDRESSTYPE_INET6)
+								{
+									int tclass = lhnet_default_dscp << 2;
+									setsockopt(lhnetsocket->inetsocket, IPPROTO_IPV6, IPV6_TCLASS, (char *)&tclass, sizeof(tclass));
 								}
 #endif
 								lhnetsocket->next = &lhnet_socketlist;
