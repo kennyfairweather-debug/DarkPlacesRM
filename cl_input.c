@@ -427,6 +427,7 @@ cvar_t cl_movement = {CVAR_SAVE, "cl_movement", "0", "enables clientside predict
 cvar_t cl_movement_replay = {0, "cl_movement_replay", "1", "use engine prediction"};
 cvar_t cl_movement_nettimeout = {CVAR_SAVE, "cl_movement_nettimeout", "0.3", "stops predicting moves when server is lagging badly (avoids major performance problems), timeout in seconds"};
 cvar_t cl_movement_minping = {CVAR_SAVE, "cl_movement_minping", "0", "whether to use prediction when ping is lower than this value in milliseconds"};
+cvar_t cl_movement_error_smooth = {CVAR_SAVE, "cl_movement_error_smooth", "0.06", "exponential decay time constant (seconds) for smoothing client movement prediction corrections (0 = instant snap)"};
 cvar_t cl_movement_track_canjump = {CVAR_SAVE, "cl_movement_track_canjump", "1", "track if the player released the jump key between two jumps to decide if he is able to jump or not; when off, this causes some \"sliding\" slightly above the floor when the jump key is held too long; if the mod allows repeated jumping by holding space all the time, this has to be set to zero too"};
 cvar_t cl_movement_maxspeed = {0, "cl_movement_maxspeed", "320", "how fast you can move (should match sv_maxspeed)"};
 cvar_t cl_movement_maxairspeed = {0, "cl_movement_maxairspeed", "30", "how fast you can move while in the air (should match sv_maxairspeed)"};
@@ -451,7 +452,7 @@ cvar_t m_accelerate_minspeed = {CVAR_SAVE, "m_accelerate_minspeed","5000", "belo
 cvar_t m_accelerate_maxspeed = {CVAR_SAVE, "m_accelerate_maxspeed","10000", "above this speed, full acceleration is done"};
 
 cvar_t cl_netfps = {CVAR_SAVE, "cl_netfps","72", "how many input packets to send to server each second"};
-cvar_t cl_netrepeatinput = {CVAR_SAVE, "cl_netrepeatinput", "1", "how many packets in a row can be lost without movement issues when using cl_movement (technically how many input messages to repeat in each packet that have not yet been acknowledged by the server), only affects DP7 and later servers (Quake uses 0, QuakeWorld uses 2, and just for comparison Quake3 uses 1)"};
+cvar_t cl_netrepeatinput = {CVAR_SAVE, "cl_netrepeatinput", "2", "how many packets in a row can be lost without movement issues when using cl_movement (technically how many input messages to repeat in each packet that have not yet been acknowledged by the server), only affects DP7 and later servers (Quake uses 0, QuakeWorld uses 2, and just for comparison Quake3 uses 1)"};
 cvar_t cl_netimmediatebuttons = {CVAR_SAVE, "cl_netimmediatebuttons", "1", "sends extra packets whenever your buttons change or an impulse is used (basically: whenever you click fire or change weapon)"};
 
 cvar_t cl_nodelta = {0, "cl_nodelta", "0", "disables delta compression of non-player entities in QW network protocol"};
@@ -1625,6 +1626,34 @@ void CL_ClientMovement_Replay(void)
 	if (!cls.demoplayback) // for bob, speedometer
 	{
 		cl.movement_replay = false;
+		if (cl.movement_predicted && cl_movement_error_smooth.value > 0.0f)
+		{
+			if (cls.servermovesequence != cl.movement_last_server_seq)
+			{
+				if (cl.movement_last_server_seq != 0)
+				{
+					vec3_t visual_prev, delta;
+					float dist;
+					VectorAdd(cl.movement_origin, cl.movement_error_offset, visual_prev);
+					VectorSubtract(visual_prev, s.origin, delta);
+					dist = VectorLength(delta);
+					if (dist >= 128.0f)
+						VectorClear(cl.movement_error_offset);
+					else if (dist > 0.5f)
+					{
+						VectorCopy(delta, cl.movement_error_offset);
+						cl.movement_last_error = dist;
+						cl.movement_last_error_time = realtime;
+					}
+				}
+				cl.movement_last_server_seq = cls.servermovesequence;
+			}
+		}
+		else
+		{
+			VectorClear(cl.movement_error_offset);
+			cl.movement_last_server_seq = cls.servermovesequence;
+		}
 		// update the interpolation target position and velocity
 		VectorCopy(s.origin, cl.movement_origin);
 		VectorCopy(s.velocity, cl.movement_velocity);
@@ -2201,6 +2230,7 @@ void CL_InitInput (void)
 	Cvar_RegisterVariable(&cl_movement_replay);
 	Cvar_RegisterVariable(&cl_movement_nettimeout);
 	Cvar_RegisterVariable(&cl_movement_minping);
+	Cvar_RegisterVariable(&cl_movement_error_smooth);
 	Cvar_RegisterVariable(&cl_movement_track_canjump);
 	Cvar_RegisterVariable(&cl_movement_maxspeed);
 	Cvar_RegisterVariable(&cl_movement_maxairspeed);

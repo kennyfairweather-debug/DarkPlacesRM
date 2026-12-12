@@ -92,6 +92,7 @@ cvar_t scr_stipple = {0, "scr_stipple", "0", "interlacing-like stippling of the 
 cvar_t scr_refresh = {0, "scr_refresh", "1", "allows you to completely shut off rendering for benchmarking purposes"};
 cvar_t scr_screenshot_name_in_mapdir = {CVAR_SAVE, "scr_screenshot_name_in_mapdir", "0", "if set to 1, screenshots are placed in a subdirectory named like the map they are from"};
 cvar_t shownetgraph = {CVAR_SAVE, "shownetgraph", "0", "shows a graph of packet sizes and other information, 0 = off, 1 = show client netgraph, 2 = show client and server netgraphs (when hosting a server)"};
+cvar_t shownetstats = {CVAR_SAVE, "shownetstats", "0", "shows live network telemetry and lag attribution (ping, jitter, packet loss, snapshot rate, prediction error, OK/NET JITTER/PKT LOSS/SRV STALL)"};
 cvar_t cl_demo_mousegrab = {0, "cl_demo_mousegrab", "0", "Allows reading the mouse input while playing demos. Useful for camera mods developed in csqc. (0: never, 1: always)"};
 cvar_t timedemo_screenshotframelist = {0, "timedemo_screenshotframelist", "", "when performing a timedemo, take screenshots of each frame in this space-separated list - example: 1 201 401"};
 cvar_t r_speeds_graph = {CVAR_SAVE, "r_speeds_graph", "0", "display a graph of renderer statistics "};
@@ -399,6 +400,142 @@ static void SCR_DrawNetGraph (void)
 			index++;
 		}
 	}
+}
+
+static void SCR_DrawNetStats (void)
+{
+	netconn_t *c;
+	int i;
+	int in_ok = 0, in_lost = 0, out_ok = 0, out_lost = 0;
+	double window = 2.0;
+	double cutoff = realtime - window;
+	double prev_t = -1.0, newest_t = -1.0, oldest_t = -1.0;
+	double sum_dt = 0.0, sum_dt2 = 0.0;
+	int dt_count = 0;
+	double max_gap_ms = 0.0;
+	double jitter_ms = 0.0;
+	double snap_hz = 0.0;
+	double in_loss_pct = 0.0, out_loss_pct = 0.0;
+	double ping_ms = 0.0;
+	float pred_err = 0.0f;
+	const char *status = "OK";
+	float sr = 0.35f, sg = 1.0f, sb = 0.45f;
+	char line1[256], line2[256];
+	float x = 8.0f, y = 54.0f, ts = 9.0f;
+	float w1, w2, wstat, boxw;
+
+	if (!shownetstats.integer)
+		return;
+	if (cls.state != ca_connected || !cls.netcon)
+		return;
+
+	c = cls.netcon;
+	if (cl.scores && cl.playerentity >= 1 && cl.playerentity <= cl.maxclients && cl.scores[cl.playerentity - 1].qw_ping > 0)
+		ping_ms = (double)cl.scores[cl.playerentity - 1].qw_ping;
+	else if (cls.servermovesequence)
+	{
+		for (i = 0; i < CL_MAX_USERCMDS; i++)
+			if (cl.movecmd[i].sequence > cls.servermovesequence)
+				ping_ms += cl.movecmd[i].msec;
+	}
+
+	for (i = 0; i < NETGRAPH_PACKETS; i++)
+	{
+		int idx = (c->incoming_packetcounter - i + NETGRAPH_PACKETS * 4) % NETGRAPH_PACKETS;
+		netgraphitem_t *g = &c->incoming_netgraph[idx];
+		if (g->time <= 0.0 || g->time < cutoff)
+			continue;
+		if (g->unreliablebytes == NETGRAPH_LOSTPACKET)
+		{
+			in_lost++;
+		}
+		else if (g->unreliablebytes != NETGRAPH_CHOKEDPACKET)
+		{
+			in_ok++;
+			if (newest_t < 0.0 || g->time > newest_t)
+				newest_t = g->time;
+			if (oldest_t < 0.0 || g->time < oldest_t)
+				oldest_t = g->time;
+			if (prev_t > 0.0 && prev_t > g->time)
+			{
+				double dt = prev_t - g->time;
+				if (dt > 0.0 && dt < 2.0)
+				{
+					sum_dt += dt;
+					sum_dt2 += dt * dt;
+					dt_count++;
+					if (dt * 1000.0 > max_gap_ms)
+						max_gap_ms = dt * 1000.0;
+				}
+			}
+			prev_t = g->time;
+		}
+	}
+
+	if (newest_t > 0.0)
+	{
+		double since_last_ms = (realtime - newest_t) * 1000.0;
+		if (since_last_ms > max_gap_ms)
+			max_gap_ms = since_last_ms;
+	}
+
+	if (dt_count >= 2)
+	{
+		double mean_dt = sum_dt / (double)dt_count;
+		double var_dt = (sum_dt2 / (double)dt_count) - (mean_dt * mean_dt);
+		if (var_dt > 0.0)
+			jitter_ms = sqrt(var_dt) * 1000.0;
+	}
+	if (in_ok >= 2 && newest_t > oldest_t)
+		snap_hz = (double)(in_ok - 1) / (newest_t - oldest_t);
+
+	for (i = 0; i < NETGRAPH_PACKETS; i++)
+	{
+		int idx = (c->outgoing_packetcounter - i + NETGRAPH_PACKETS * 4) % NETGRAPH_PACKETS;
+		netgraphitem_t *g = &c->outgoing_netgraph[idx];
+		if (g->time <= 0.0 || g->time < cutoff)
+			continue;
+		if (g->unreliablebytes == NETGRAPH_LOSTPACKET)
+			out_lost++;
+		else if (g->unreliablebytes != NETGRAPH_CHOKEDPACKET)
+			out_ok++;
+	}
+
+	if (in_ok + in_lost > 0)
+		in_loss_pct = 100.0 * (double)in_lost / (double)(in_ok + in_lost);
+	if (out_ok + out_lost > 0)
+		out_loss_pct = 100.0 * (double)out_lost / (double)(out_ok + out_lost);
+	if (realtime - cl.movement_last_error_time < 2.0)
+		pred_err = cl.movement_last_error;
+
+	if (in_loss_pct >= 1.0 || out_loss_pct >= 1.0)
+	{
+		status = "PKT LOSS";
+		sr = 1.0f; sg = 0.3f; sb = 0.3f;
+	}
+	else if (max_gap_ms >= 120.0)
+	{
+		status = "SRV STALL";
+		sr = 1.0f; sg = 0.6f; sb = 0.2f;
+	}
+	else if (jitter_ms >= 12.0)
+	{
+		status = "NET JITTER";
+		sr = 1.0f; sg = 0.9f; sb = 0.25f;
+	}
+
+	dpsnprintf(line1, sizeof(line1), "NET: %.0fms (+/-%.1fms) | LOSS: %.1f%%/%.1f%% | SNAP: %.0fHz (gap %.0fms)",
+		ping_ms, jitter_ms, in_loss_pct, out_loss_pct, snap_hz, max_gap_ms);
+	dpsnprintf(line2, sizeof(line2), "PRED ERR: %.1fu | STATUS: ", pred_err);
+
+	w1 = DrawQ_TextWidth(line1, 0, ts, ts, false, FONT_DEFAULT);
+	w2 = DrawQ_TextWidth(line2, 0, ts, ts, false, FONT_DEFAULT);
+	wstat = DrawQ_TextWidth(status, 0, ts, ts, false, FONT_DEFAULT);
+	boxw = max(w1, w2 + wstat) + 10.0f;
+	DrawQ_Fill(x - 4.0f, y - 3.0f, boxw, ts * 2.0f + 9.0f, 0.0f, 0.0f, 0.0f, 0.55f, 0);
+	DrawQ_String(x, y, line1, 0, ts, ts, 0.92f, 0.96f, 1.0f, 1.0f, 0, NULL, false, FONT_DEFAULT);
+	DrawQ_String(x, y + ts + 2.0f, line2, 0, ts, ts, 0.85f, 0.88f, 0.92f, 1.0f, 0, NULL, false, FONT_DEFAULT);
+	DrawQ_String(x + w2, y + ts + 2.0f, status, 0, ts, ts, sr, sg, sb, 1.0f, 0, NULL, false, FONT_DEFAULT);
 }
 
 /*
@@ -1404,6 +1541,7 @@ void CL_Screen_Init(void)
 	Cvar_RegisterVariable(&scr_stipple);
 	Cvar_RegisterVariable(&scr_refresh);
 	Cvar_RegisterVariable(&shownetgraph);
+	Cvar_RegisterVariable(&shownetstats);
 	Cvar_RegisterVariable(&cl_demo_mousegrab);
 	Cvar_RegisterVariable(&timedemo_screenshotframelist);
 	Cvar_RegisterVariable(&r_speeds_graph);
@@ -2254,6 +2392,7 @@ static void SCR_DrawScreen (void)
 		SCR_CheckDrawCenterString();
 	}
 	SCR_DrawNetGraph ();
+	SCR_DrawNetStats ();
 #ifdef CONFIG_VIDEO_CAPTURE
 	if (cl_capturevideo_game_only.integer && !R_Stereo_Active())
 		SCR_CaptureVideo();
