@@ -16,8 +16,40 @@ cvar_t r_sdlgpu_dlights = {CVAR_SAVE, "r_sdlgpu_dlights", "1", "enable single-pa
 cvar_t r_sdlgpu_ssao = {CVAR_SAVE, "r_sdlgpu_ssao", "1", "enable depth-based Screen-Space Ambient Occlusion in SDL_GPU"};
 cvar_t r_sdlgpu_ssao_intensity = {CVAR_SAVE, "r_sdlgpu_ssao_intensity", "0.45", "SSAO contact shadow intensity in SDL_GPU"};
 cvar_t r_sdlgpu_ssao_radius = {CVAR_SAVE, "r_sdlgpu_ssao_radius", "0.4", "SSAO sampling radius scale in SDL_GPU"};
+cvar_t r_sdlgpu_ssao_scale = {CVAR_SAVE, "r_sdlgpu_ssao_scale", "0", "SSAO downscale divisor (0 = auto: 4 at >=4MP / 2 below, 2 = half-res, 4 = quarter-res)"};
 cvar_t r_sdlgpu_sharpen = {CVAR_SAVE, "r_sdlgpu_sharpen", "0.35", "AMD FidelityFX CAS contrast-adaptive sharpening strength in SDL_GPU (0..1)"};
+cvar_t r_sdlgpu_water = {CVAR_SAVE, "r_sdlgpu_water", "1", "enable animated procedural Fresnel water ripples & specular glints in SDL_GPU"};
+cvar_t r_sdlgpu_shadows = {CVAR_SAVE, "r_sdlgpu_shadows", "1", "enable real-time ground contact shadows under players, flags & items in SDL_GPU"};
 cvar_t r_sdlgpu_profile = {0, "r_sdlgpu_profile", "0", "print per-second SDL_GPU frame timing breakdown to console"};
+
+static void SDLGPU_PresetUltra_f(void)
+{
+	Cvar_SetValueQuick(&r_sdlgpu_msaa, 4);
+	Cvar_SetValueQuick(&r_sdlgpu_bloom, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_bloom_intensity, 0.35f);
+	Cvar_SetValueQuick(&r_sdlgpu_tonemap, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_dlights, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_ssao, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_ssao_intensity, 0.45f);
+	Cvar_SetValueQuick(&r_sdlgpu_ssao_scale, 0);
+	Cvar_SetValueQuick(&r_sdlgpu_sharpen, 0.35f);
+	Cvar_SetValueQuick(&r_sdlgpu_water, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_shadows, 1);
+	Con_Printf("SDL_GPU preset: ULTRA (4x MSAA, HDR Bloom, SSAO, Dynamic Lights, Water, Shadows, CAS)\n");
+}
+
+static void SDLGPU_PresetCompetitive_f(void)
+{
+	Cvar_SetValueQuick(&r_sdlgpu_msaa, 2);
+	Cvar_SetValueQuick(&r_sdlgpu_bloom, 0);
+	Cvar_SetValueQuick(&r_sdlgpu_tonemap, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_dlights, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_ssao, 0);
+	Cvar_SetValueQuick(&r_sdlgpu_sharpen, 0.35f);
+	Cvar_SetValueQuick(&r_sdlgpu_water, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_shadows, 1);
+	Con_Printf("SDL_GPU preset: COMPETITIVE (2x MSAA, CAS, Dynamic Lights, Ground Shadows — max FPS & clarity)\n");
+}
 
 void SDLGPU_RegisterCvars(void)
 {
@@ -32,8 +64,13 @@ void SDLGPU_RegisterCvars(void)
 	Cvar_RegisterVariable(&r_sdlgpu_ssao);
 	Cvar_RegisterVariable(&r_sdlgpu_ssao_intensity);
 	Cvar_RegisterVariable(&r_sdlgpu_ssao_radius);
+	Cvar_RegisterVariable(&r_sdlgpu_ssao_scale);
 	Cvar_RegisterVariable(&r_sdlgpu_sharpen);
+	Cvar_RegisterVariable(&r_sdlgpu_water);
+	Cvar_RegisterVariable(&r_sdlgpu_shadows);
 	Cvar_RegisterVariable(&r_sdlgpu_profile);
+	Cmd_AddCommand("r_sdlgpu_preset_ultra", SDLGPU_PresetUltra_f, "apply high-fidelity Metal graphics preset");
+	Cmd_AddCommand("r_sdlgpu_preset_competitive", SDLGPU_PresetCompetitive_f, "apply high-FPS competitive Metal graphics preset");
 }
 
 #define MAX_SDLGPU_TEXTURES    8192
@@ -97,6 +134,8 @@ typedef struct sdlgpu_dlight_u_s
 	float meta[4]; // x = num_lights, yzw = camera world pos
 	float pos_radius[SDLGPU_MAX_DLIGHTS][4];
 	float color[SDLGPU_MAX_DLIGHTS][4];
+	float shadow_meta[4]; // x = num_shadows
+	float shadows[SDLGPU_MAX_SHADOWS][4]; // xyz = foot pos, w = radius
 } sdlgpu_dlight_u_t;
 
 typedef struct sdlgpu_surface_frag_u_s
@@ -225,6 +264,7 @@ typedef struct sdlgpu_state_s
 	Uint32 bloom_height;
 	Uint32 ssao_width;
 	Uint32 ssao_height;
+	Uint32 ssao_alloc_div;
 	SDL_GPUSampleCount hdr_alloc_samples;
 
 	// Post-process shaders & pipelines
@@ -755,15 +795,23 @@ static qboolean SDLGPU_EnsureHDRTargets(Uint32 w, Uint32 h)
 {
 	SDL_GPUSampleCount want_samples;
 	SDL_GPUTextureCreateInfo tinfo;
-	Uint32 bw, bh;
+	Uint32 bw, bh, want_ssao_div;
 
 	if (w == 0 || h == 0 || !gpu.pso_composite)
 		return false;
 
 	want_samples = SDLGPU_ChooseSampleCount();
+	if (r_sdlgpu_ssao_scale.integer >= 4)
+		want_ssao_div = 4;
+	else if (r_sdlgpu_ssao_scale.integer == 2)
+		want_ssao_div = 2;
+	else
+		want_ssao_div = ((Uint64)w * (Uint64)h >= 4000000u) ? 4u : 2u;
+
 	if (gpu.hdr_resolve_tex && gpu.hdr_depth_tex &&
 		gpu.hdr_width == w && gpu.hdr_height == h &&
-		gpu.hdr_alloc_samples == want_samples)
+		gpu.hdr_alloc_samples == want_samples &&
+		gpu.ssao_alloc_div == want_ssao_div)
 		return true;
 
 	// If MSAA sample count changed live, drop cached 3D HDR PSOs so they rebuild with the new sample count
@@ -826,8 +874,8 @@ static qboolean SDLGPU_EnsureHDRTargets(Uint32 w, Uint32 h)
 		gpu.bloom_tex[1] = SDL_CreateGPUTexture(gpu.device, &tinfo);
 
 		{
-			Uint32 sw = (w >= 2) ? (w / 2) : 1;
-			Uint32 sh = (h >= 2) ? (h / 2) : 1;
+			Uint32 sw = (w >= want_ssao_div) ? (w / want_ssao_div) : 1;
+			Uint32 sh = (h >= want_ssao_div) ? (h / want_ssao_div) : 1;
 			tinfo.format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
 			tinfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
 			tinfo.width = sw;
@@ -837,6 +885,7 @@ static qboolean SDLGPU_EnsureHDRTargets(Uint32 w, Uint32 h)
 			gpu.ssao_tex[1] = SDL_CreateGPUTexture(gpu.device, &tinfo);
 			gpu.ssao_width = sw;
 			gpu.ssao_height = sh;
+			gpu.ssao_alloc_div = want_ssao_div;
 		}
 
 		if (!gpu.hdr_resolve_tex || !gpu.hdr_depth_tex || !gpu.bloom_tex[0] || !gpu.bloom_tex[1] ||
@@ -1380,6 +1429,23 @@ void SDLGPU_SetDynamicLights(int count, const float *pos_radius4f, const float *
 		memcpy(gpu.dlights.pos_radius[i], pos_radius4f + i * 4, sizeof(float[4]));
 		memcpy(gpu.dlights.color[i], color4f + i * 4, sizeof(float[4]));
 	}
+}
+
+void SDLGPU_SetShadowCasters(int count, const float *pos_radius4f)
+{
+	int i;
+	if (!gpu.initialized)
+		return;
+	if (!r_sdlgpu_shadows.integer || count <= 0 || !pos_radius4f)
+	{
+		gpu.dlights.shadow_meta[0] = 0.0f;
+		return;
+	}
+	if (count > SDLGPU_MAX_SHADOWS)
+		count = SDLGPU_MAX_SHADOWS;
+	gpu.dlights.shadow_meta[0] = (float)count;
+	for (i = 0; i < count; i++)
+		memcpy(gpu.dlights.shadows[i], pos_radius4f + i * 4, sizeof(float[4]));
 }
 
 void SDLGPU_SetupDepth(void)
@@ -2161,7 +2227,7 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 					SDL_EndGPURenderPass(spass);
 				}
 
-				// Edge-aware bilateral blur (ssao_tex[0] + hdr_resolve_tex.a -> ssao_tex[1])
+				// Edge-aware separable H bilateral blur (ssao_tex[0] + hdr_resolve_tex.a -> ssao_tex[1])
 				pctarget.texture = gpu.ssao_tex[1];
 				spass = SDL_BeginGPURenderPass(cmdbuf, &pctarget, 1, NULL);
 				if (spass)
@@ -2175,6 +2241,28 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 					pbinds[1].sampler = gpu.samplers[3];
 					SDL_BindGPUFragmentSamplers(spass, 0, pbinds, 2);
 					pu[0] = 1.0f / (float)gpu.ssao_width;
+					pu[1] = 0.0f;
+					pu[2] = 0.0f;
+					pu[3] = 0.0f;
+					SDL_PushGPUFragmentUniformData(cmdbuf, 0, pu, sizeof(pu));
+					SDL_DrawGPUPrimitives(spass, 3, 1, 0, 0);
+					SDL_EndGPURenderPass(spass);
+				}
+
+				// Edge-aware separable V bilateral blur (ssao_tex[1] + hdr_resolve_tex.a -> ssao_tex[0])
+				pctarget.texture = gpu.ssao_tex[0];
+				spass = SDL_BeginGPURenderPass(cmdbuf, &pctarget, 1, NULL);
+				if (spass)
+				{
+					SDL_BindGPUGraphicsPipeline(spass, gpu.pso_ssao_blur);
+					SDL_SetGPUViewport(spass, &pvp);
+					SDL_SetGPUScissor(spass, &psc);
+					pbinds[0].texture = gpu.ssao_tex[1];
+					pbinds[0].sampler = gpu.samplers[3];
+					pbinds[1].texture = gpu.hdr_resolve_tex;
+					pbinds[1].sampler = gpu.samplers[3];
+					SDL_BindGPUFragmentSamplers(spass, 0, pbinds, 2);
+					pu[0] = 0.0f;
 					pu[1] = 1.0f / (float)gpu.ssao_height;
 					pu[2] = 0.0f;
 					pu[3] = 0.0f;
@@ -2210,7 +2298,7 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 					pbinds[0].sampler = gpu.samplers[3];
 					pbinds[1].texture = gpu.bloom_tex[0];
 					pbinds[1].sampler = gpu.samplers[3];
-					pbinds[2].texture = gpu.ssao_tex[1];
+					pbinds[2].texture = gpu.ssao_tex[0];
 					pbinds[2].sampler = gpu.samplers[3];
 					SDL_BindGPUFragmentSamplers(cpass, 0, pbinds, 3);
 					pu8[0] = bloom_on ? r_sdlgpu_bloom_intensity.value : 0.0f;

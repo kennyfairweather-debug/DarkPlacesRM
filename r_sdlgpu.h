@@ -14,6 +14,7 @@ typedef enum sdlgpu_shader_e
 } sdlgpu_shader_t;
 
 #define SDLGPU_MAX_DLIGHTS 16
+#define SDLGPU_MAX_SHADOWS 16
 
 typedef struct sdlgpu_surface_params_s
 {
@@ -52,12 +53,16 @@ extern cvar_t r_sdlgpu_dlights;
 extern cvar_t r_sdlgpu_ssao;
 extern cvar_t r_sdlgpu_ssao_intensity;
 extern cvar_t r_sdlgpu_ssao_radius;
+extern cvar_t r_sdlgpu_ssao_scale;
 extern cvar_t r_sdlgpu_sharpen;
+extern cvar_t r_sdlgpu_water;
+extern cvar_t r_sdlgpu_shadows;
 
 void SDLGPU_RegisterCvars(void);
 
-// Dynamic point lights (called once per 3D frame from R_RenderScene)
+// Dynamic point lights & ground contact shadows (called once per 3D frame from R_RenderScene)
 void SDLGPU_SetDynamicLights(int count, const float *pos_radius4f, const float *color4f);
+void SDLGPU_SetShadowCasters(int count, const float *pos_radius4f);
 
 // Device & swapchain lifecycle (called from vid_sdl.c)
 qboolean SDLGPU_Init(void *sdl_window, int width, int height, qboolean vsync);

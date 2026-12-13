@@ -2320,6 +2320,8 @@ void R_SetupShader_Surface(const vec3_t lightcolorbase, qboolean modellighting, 
 				sp.fog_params[0] = rsurface.fograngerecip;
 				sp.fog_params[1] = 1.0f;
 			}
+			if (r_sdlgpu_water.integer && (rsurface.texture->currentmaterialflags & (MATERIALFLAG_WATERSHADER | MATERIALFLAG_WATERALPHA | MATERIALFLAG_REFRACTION)))
+				sp.fog_params[2] = (float)fmod(r_refdef.scene.time, 1000.0) + 1.0f;
 			sp.eye_pos[0] = rsurface.localvieworigin[0];
 			sp.eye_pos[1] = rsurface.localvieworigin[1];
 			sp.eye_pos[2] = rsurface.localvieworigin[2];
@@ -6436,6 +6438,42 @@ void R_RenderScene(int fbo, rtexture_t *depthtexture, rtexture_t *colortexture)
 			}
 		}
 		SDLGPU_SetDynamicLights(dl_count, dl_pos_r, dl_col);
+
+		{
+			float sh_pos_r[SDLGPU_MAX_SHADOWS * 4];
+			int sh_count = 0;
+			if (r_sdlgpu_shadows.integer)
+			{
+				int ei;
+				for (ei = 0; ei < r_refdef.scene.numentities && sh_count < SDLGPU_MAX_SHADOWS; ei++)
+				{
+					const entity_render_t *e = r_refdef.scene.entities[ei];
+					vec3_t center;
+					float sx, sy, sz, rad;
+					if (!e || !e->model || e == r_refdef.scene.worldentity)
+						continue;
+					if (e->flags & (RENDER_VIEWMODEL | RENDER_NOSELFSHADOW | RENDER_ADDITIVE | RENDER_EXTERIORMODEL))
+						continue;
+					if (e->model->type != mod_alias && e->model->type != mod_brushq1 && e->model->type != mod_brushq2 && e->model->type != mod_brushq3)
+						continue;
+					sx = e->maxs[0] - e->mins[0];
+					sy = e->maxs[1] - e->mins[1];
+					sz = e->maxs[2] - e->mins[2];
+					if (sx < 8.0f || sy < 8.0f || sz < 8.0f || sx > 120.0f || sy > 120.0f)
+						continue;
+					center[0] = 0.5f * (e->mins[0] + e->maxs[0]);
+					center[1] = 0.5f * (e->mins[1] + e->maxs[1]);
+					center[2] = e->mins[2] + 2.0f;
+					rad = bound(12.0f, 0.48f * max(sx, sy), 34.0f);
+					sh_pos_r[sh_count * 4 + 0] = center[0];
+					sh_pos_r[sh_count * 4 + 1] = center[1];
+					sh_pos_r[sh_count * 4 + 2] = center[2];
+					sh_pos_r[sh_count * 4 + 3] = rad;
+					sh_count++;
+				}
+			}
+			SDLGPU_SetShadowCasters(sh_count, sh_pos_r);
+		}
 	}
 #endif
 
