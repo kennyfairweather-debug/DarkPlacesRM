@@ -438,6 +438,7 @@ static const char *sdlgpu_msl_bloom_bright_frag =
 "        src_tex.sample(src_samp, in.uv + float2(-o.x,  o.y)).rgb +\n"
 "        src_tex.sample(src_samp, in.uv + float2( o.x,  o.y)).rgb\n"
 "    );\n"
+"    c = clamp(c, float3(0.0), float3(4.0));\n"
 "    float lum = max(c.r, max(c.g, c.b));\n"
 "    float thr = u.params.z;\n"
 "    float knee = max(u.params.w, 0.05);\n"

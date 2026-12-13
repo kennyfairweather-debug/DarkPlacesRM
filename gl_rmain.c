@@ -6111,6 +6111,17 @@ void R_UpdateVariables(void)
 	r_refdef.scene.rtworldshadows = r_shadow_realtime_world_shadows.integer && vid.stencil;
 	r_refdef.scene.rtdlight = (r_shadow_realtime_dlight.integer != 0 && !gl_flashblend.integer && !(r_refdef.view.camera && r_water_lowquality.integer >= 1));
 	r_refdef.scene.rtdlightshadows = r_refdef.scene.rtdlight && r_shadow_realtime_dlight_shadows.integer && vid.stencil;
+#ifdef DP_SDL3
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+		// SDL_GPU evaluates dynamic point lights in a single forward+ pass (r_sdlgpu_dlights);
+		// disable legacy multi-pass stencil/scissor rtlight passes so they don't draw flat scissor boxes.
+		r_refdef.scene.rtworld = false;
+		r_refdef.scene.rtworldshadows = false;
+		r_refdef.scene.rtdlight = false;
+		r_refdef.scene.rtdlightshadows = false;
+	}
+#endif
 	r_refdef.lightmapintensity = r_refdef.scene.rtworld ? r_shadow_realtime_world_lightmaps.value : 1;
 	if (FAKELIGHT_ENABLED)
 	{
@@ -6417,9 +6428,9 @@ void R_RenderScene(int fbo, rtexture_t *depthtexture, rtexture_t *colortexture)
 				dl_pos_r[dl_count * 4 + 1] = l->shadoworigin[1];
 				dl_pos_r[dl_count * 4 + 2] = l->shadoworigin[2];
 				dl_pos_r[dl_count * 4 + 3] = l->radius;
-				dl_col[dl_count * 4 + 0] = l->color[0] * r_refdef.view.colorscale * 1.25f;
-				dl_col[dl_count * 4 + 1] = l->color[1] * r_refdef.view.colorscale * 1.25f;
-				dl_col[dl_count * 4 + 2] = l->color[2] * r_refdef.view.colorscale * 1.25f;
+				dl_col[dl_count * 4 + 0] = min(l->color[0] * r_refdef.view.colorscale * 0.85f, 3.0f);
+				dl_col[dl_count * 4 + 1] = min(l->color[1] * r_refdef.view.colorscale * 0.85f, 3.0f);
+				dl_col[dl_count * 4 + 2] = min(l->color[2] * r_refdef.view.colorscale * 0.85f, 3.0f);
 				dl_col[dl_count * 4 + 3] = 1.0f;
 				dl_count++;
 			}
