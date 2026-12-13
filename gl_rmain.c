@@ -2320,6 +2320,8 @@ void R_SetupShader_Surface(const vec3_t lightcolorbase, qboolean modellighting, 
 				sp.fog_params[0] = rsurface.fograngerecip;
 				sp.fog_params[1] = 1.0f;
 			}
+			if (r_sdlgpu_water.integer && (rsurface.texture->currentmaterialflags & (MATERIALFLAG_WATERSHADER | MATERIALFLAG_WATERALPHA | MATERIALFLAG_REFRACTION)))
+				sp.fog_params[2] = (float)fmod(r_refdef.scene.time, 1000.0) + 1.0f;
 			sp.eye_pos[0] = rsurface.localvieworigin[0];
 			sp.eye_pos[1] = rsurface.localvieworigin[1];
 			sp.eye_pos[2] = rsurface.localvieworigin[2];
@@ -2347,6 +2349,7 @@ void R_SetupShader_Surface(const vec3_t lightcolorbase, qboolean modellighting, 
 			sp.deluxe_params[2] = max(1.0f, r_hdr_glowintensity.value * 1.4f);
 
 			Matrix4x4_ToArrayFloatGL(&rsurface.texture->currenttexmatrix, sp.texmatrix);
+			Matrix4x4_ToArrayFloatGL(&rsurface.matrix, sp.modelmatrix);
 
 			SDLGPU_SetupSurface(&sp);
 		}
@@ -6110,6 +6113,17 @@ void R_UpdateVariables(void)
 	r_refdef.scene.rtworldshadows = r_shadow_realtime_world_shadows.integer && vid.stencil;
 	r_refdef.scene.rtdlight = (r_shadow_realtime_dlight.integer != 0 && !gl_flashblend.integer && !(r_refdef.view.camera && r_water_lowquality.integer >= 1));
 	r_refdef.scene.rtdlightshadows = r_refdef.scene.rtdlight && r_shadow_realtime_dlight_shadows.integer && vid.stencil;
+#ifdef DP_SDL3
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+		// SDL_GPU evaluates dynamic point lights in a single forward+ pass (r_sdlgpu_dlights);
+		// disable legacy multi-pass stencil/scissor rtlight passes so they don't draw flat scissor boxes.
+		r_refdef.scene.rtworld = false;
+		r_refdef.scene.rtworldshadows = false;
+		r_refdef.scene.rtdlight = false;
+		r_refdef.scene.rtdlightshadows = false;
+	}
+#endif
 	r_refdef.lightmapintensity = r_refdef.scene.rtworld ? r_shadow_realtime_world_lightmaps.value : 1;
 	if (FAKELIGHT_ENABLED)
 	{
@@ -6393,6 +6407,75 @@ void R_RenderScene(int fbo, rtexture_t *depthtexture, rtexture_t *colortexture)
 
 	if (r_timereport_active)
 		R_TimeReport("beginscene");
+
+#ifdef DP_SDL3
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+		float dl_pos_r[SDLGPU_MAX_DLIGHTS * 4];
+		float dl_col[SDLGPU_MAX_DLIGHTS * 4];
+		int dl_count = 0;
+		if (r_sdlgpu_dlights.integer)
+		{
+			int li;
+			for (li = 0; li < r_refdef.scene.numlights && dl_count < SDLGPU_MAX_DLIGHTS; li++)
+			{
+				const rtlight_t *l = r_refdef.scene.lights[li];
+				float intensity;
+				if (!l || l->radius <= 1.0f)
+					continue;
+				intensity = l->color[0] + l->color[1] + l->color[2];
+				if (intensity <= 0.01f)
+					continue;
+				dl_pos_r[dl_count * 4 + 0] = l->shadoworigin[0];
+				dl_pos_r[dl_count * 4 + 1] = l->shadoworigin[1];
+				dl_pos_r[dl_count * 4 + 2] = l->shadoworigin[2];
+				dl_pos_r[dl_count * 4 + 3] = l->radius;
+				dl_col[dl_count * 4 + 0] = min(l->color[0] * r_refdef.view.colorscale * 0.85f, 3.0f);
+				dl_col[dl_count * 4 + 1] = min(l->color[1] * r_refdef.view.colorscale * 0.85f, 3.0f);
+				dl_col[dl_count * 4 + 2] = min(l->color[2] * r_refdef.view.colorscale * 0.85f, 3.0f);
+				dl_col[dl_count * 4 + 3] = 1.0f;
+				dl_count++;
+			}
+		}
+		SDLGPU_SetDynamicLights(dl_count, dl_pos_r, dl_col);
+
+		{
+			float sh_pos_r[SDLGPU_MAX_SHADOWS * 4];
+			int sh_count = 0;
+			if (r_sdlgpu_shadows.integer)
+			{
+				int ei;
+				for (ei = 0; ei < r_refdef.scene.numentities && sh_count < SDLGPU_MAX_SHADOWS; ei++)
+				{
+					const entity_render_t *e = r_refdef.scene.entities[ei];
+					vec3_t center;
+					float sx, sy, sz, rad;
+					if (!e || !e->model || e == r_refdef.scene.worldentity)
+						continue;
+					if (e->flags & (RENDER_VIEWMODEL | RENDER_NOSELFSHADOW | RENDER_ADDITIVE | RENDER_EXTERIORMODEL))
+						continue;
+					if (e->model->type != mod_alias && e->model->type != mod_brushq1 && e->model->type != mod_brushq2 && e->model->type != mod_brushq3)
+						continue;
+					sx = e->maxs[0] - e->mins[0];
+					sy = e->maxs[1] - e->mins[1];
+					sz = e->maxs[2] - e->mins[2];
+					if (sx < 8.0f || sy < 8.0f || sz < 8.0f || sx > 120.0f || sy > 120.0f)
+						continue;
+					center[0] = 0.5f * (e->mins[0] + e->maxs[0]);
+					center[1] = 0.5f * (e->mins[1] + e->maxs[1]);
+					center[2] = e->mins[2] + 2.0f;
+					rad = bound(12.0f, 0.48f * max(sx, sy), 34.0f);
+					sh_pos_r[sh_count * 4 + 0] = center[0];
+					sh_pos_r[sh_count * 4 + 1] = center[1];
+					sh_pos_r[sh_count * 4 + 2] = center[2];
+					sh_pos_r[sh_count * 4 + 3] = rad;
+					sh_count++;
+				}
+			}
+			SDLGPU_SetShadowCasters(sh_count, sh_pos_r);
+		}
+	}
+#endif
 
 	if (r_water.integer && r_refdef.scene.worldmodel && r_refdef.scene.worldmodel->brushq3.num_fogs > 0 && !r_fb.water.renderingscene)
 	{
