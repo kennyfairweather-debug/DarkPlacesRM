@@ -57,6 +57,9 @@ extern cvar_t r_sdlgpu_ssao_scale;
 extern cvar_t r_sdlgpu_sharpen;
 extern cvar_t r_sdlgpu_water;
 extern cvar_t r_sdlgpu_shadows;
+extern cvar_t r_sdlgpu_relief;
+extern cvar_t r_sdlgpu_relief_scale;
+extern cvar_t r_sdlgpu_dlight_shadows;
 
 void SDLGPU_RegisterCvars(void);
 
