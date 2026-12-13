@@ -92,6 +92,7 @@ cvar_t scr_stipple = {0, "scr_stipple", "0", "interlacing-like stippling of the 
 cvar_t scr_refresh = {0, "scr_refresh", "1", "allows you to completely shut off rendering for benchmarking purposes"};
 cvar_t scr_screenshot_name_in_mapdir = {CVAR_SAVE, "scr_screenshot_name_in_mapdir", "0", "if set to 1, screenshots are placed in a subdirectory named like the map they are from"};
 cvar_t shownetgraph = {CVAR_SAVE, "shownetgraph", "0", "shows a graph of packet sizes and other information, 0 = off, 1 = show client netgraph, 2 = show client and server netgraphs (when hosting a server)"};
+cvar_t showframetime = {CVAR_SAVE, "showframetime", "0", "shows live frametime (ms), 1% low FPS, max spike, and 120-frame sparkline graph"};
 cvar_t cl_demo_mousegrab = {0, "cl_demo_mousegrab", "0", "Allows reading the mouse input while playing demos. Useful for camera mods developed in csqc. (0: never, 1: always)"};
 cvar_t timedemo_screenshotframelist = {0, "timedemo_screenshotframelist", "", "when performing a timedemo, take screenshots of each frame in this space-separated list - example: 1 201 401"};
 cvar_t r_speeds_graph = {CVAR_SAVE, "r_speeds_graph", "0", "display a graph of renderer statistics "};
@@ -1404,6 +1405,7 @@ void CL_Screen_Init(void)
 	Cvar_RegisterVariable(&scr_stipple);
 	Cvar_RegisterVariable(&scr_refresh);
 	Cvar_RegisterVariable(&shownetgraph);
+	Cvar_RegisterVariable(&showframetime);
 	Cvar_RegisterVariable(&cl_demo_mousegrab);
 	Cvar_RegisterVariable(&timedemo_screenshotframelist);
 	Cvar_RegisterVariable(&r_speeds_graph);
@@ -2107,6 +2109,101 @@ void R_ClearScreen(qboolean fogcolor)
 
 int r_stereo_side;
 
+static void SCR_DrawFrametime(void)
+{
+	static double last_t = 0.0;
+	static float ring[120];
+	static int ring_pos = 0;
+	static int ring_count = 0;
+	double now_t;
+	float dt_ms;
+	float sum = 0.0f, max_ms = 0.0f, top1 = 0.0f, top2 = 0.0f;
+	float avg_ms, low1_fps;
+	float panel_w = 196.0f, panel_h = 46.0f;
+	float px, py, gx, gy, gw, gh, bar_w, ref_y;
+	int i;
+	char label[96];
+
+	now_t = Sys_DirtyTime();
+	if (last_t > 0.0)
+	{
+		dt_ms = (float)((now_t - last_t) * 1000.0);
+		if (dt_ms > 0.0f && dt_ms < 250.0f)
+		{
+			ring[ring_pos] = dt_ms;
+			ring_pos = (ring_pos + 1) % 120;
+			if (ring_count < 120)
+				ring_count++;
+		}
+	}
+	last_t = now_t;
+
+	if (!showframetime.integer || ring_count < 2)
+		return;
+
+	for (i = 0; i < ring_count; i++)
+	{
+		float v = ring[i];
+		sum += v;
+		if (v > max_ms)
+			max_ms = v;
+		if (v >= top1)
+		{
+			top2 = top1;
+			top1 = v;
+		}
+		else if (v > top2)
+		{
+			top2 = v;
+		}
+	}
+	avg_ms = sum / (float)ring_count;
+	low1_fps = (top2 > 0.1f) ? (1000.0f / top2) : ((top1 > 0.1f) ? (1000.0f / top1) : 0.0f);
+
+	px = vid_conwidth.value - panel_w - 8.0f;
+	py = 8.0f;
+	if (px < 4.0f)
+		px = 4.0f;
+
+	// Dark translucent backing panel
+	DrawQ_Fill(px, py, panel_w, panel_h, 0.05f, 0.07f, 0.10f, 0.72f, 0);
+
+	dpsnprintf(label, sizeof(label), "FT %.1fms  1%%L %.0ffps  MAX %.1f", avg_ms, low1_fps, max_ms);
+	DrawQ_String(px + 5.0f, py + 3.0f, label, 0, 7.0f, 7.0f, 0.90f, 0.95f, 1.0f, 0.95f, 0, NULL, true, FONT_DEFAULT);
+
+	gx = px + 6.0f;
+	gy = py + 14.0f;
+	gw = panel_w - 12.0f;
+	gh = panel_h - 18.0f;
+	bar_w = gw / 120.0f;
+
+	// Faint 8.33ms (120Hz) reference line (graph full scale = 25ms)
+	ref_y = gy + gh - (8.333f / 25.0f) * gh;
+	DrawQ_Fill(gx, ref_y, gw, 1.0f, 0.4f, 0.7f, 1.0f, 0.35f, 0);
+
+	for (i = 0; i < ring_count; i++)
+	{
+		int idx = (ring_pos - ring_count + i + 120) % 120;
+		float v = ring[idx];
+		float frac = bound(0.02f, v / 25.0f, 1.0f);
+		float bh = frac * gh;
+		float r, g, b;
+		if (v <= 8.8f)
+		{
+			r = 0.25f; g = 0.90f; b = 0.45f;
+		}
+		else if (v <= 16.8f)
+		{
+			r = 0.95f; g = 0.80f; b = 0.20f;
+		}
+		else
+		{
+			r = 0.98f; g = 0.28f; b = 0.25f;
+		}
+		DrawQ_Fill(gx + (float)i * bar_w, gy + gh - bh, max(1.0f, bar_w), bh, r, g, b, 0.90f, 0);
+	}
+}
+
 static void SCR_DrawScreen (void)
 {
 	Draw_Frame();
@@ -2278,6 +2375,7 @@ static void SCR_DrawScreen (void)
 	R_TimeReport_EndFrame();
 	R_TimeReport_BeginFrame();
 	Sbar_ShowFPS();
+	SCR_DrawFrametime();
 
 	DrawQ_Finish();
 
