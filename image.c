@@ -29,6 +29,54 @@ void Image_CopyMux(unsigned char *outpixels, const unsigned char *inpixels, int 
 	int row_inc = (inputflipy ? -inputwidth : inputwidth) * numinputcomponents, col_inc = (inputflipx ? -1 : 1) * numinputcomponents;
 	int row_ofs = (inputflipy ? (inputheight - 1) * inputwidth * numinputcomponents : 0), col_ofs = (inputflipx ? (inputwidth - 1) * numinputcomponents : 0);
 
+#ifdef IMAGE_USE_NEON
+	if (!inputflipdiagonal && numoutputcomponents == 4 && numinputcomponents == 4)
+	{
+		uint8_t tbl_arr[16], cst_arr[16];
+		uint8x16_t vtbl, vcst;
+		int p;
+		for (p = 0; p < 4; p++)
+		{
+			int sp = inputflipx ? (3 - p) : p;
+			for (c = 0; c < 4; c++)
+			{
+				index = outputinputcomponentindices[c];
+				if (index & 0x80000000)
+				{
+					tbl_arr[p * 4 + c] = 0xFF;
+					cst_arr[p * 4 + c] = (uint8_t)index;
+				}
+				else
+				{
+					tbl_arr[p * 4 + c] = (uint8_t)(sp * 4 + index);
+					cst_arr[p * 4 + c] = 0;
+				}
+			}
+		}
+		vtbl = vld1q_u8(tbl_arr);
+		vcst = vld1q_u8(cst_arr);
+		for (y = 0, line = inpixels + row_ofs; y < inputheight; y++, line += row_inc)
+		{
+			in = line + col_ofs;
+			x = 0;
+			if (!inputflipx)
+			{
+				for (; x + 4 <= inputwidth; x += 4, in += 16, outpixels += 16)
+					vst1q_u8(outpixels, vorrq_u8(vqtbl1q_u8(vld1q_u8(in), vtbl), vcst));
+			}
+			else
+			{
+				for (; x + 4 <= inputwidth; x += 4, in -= 16, outpixels += 16)
+					vst1q_u8(outpixels, vorrq_u8(vqtbl1q_u8(vld1q_u8(in - 12), vtbl), vcst));
+			}
+			for (; x < inputwidth; x++, in += col_inc, outpixels += 4)
+				for (c = 0; c < 4; c++)
+					outpixels[c] = ((index = outputinputcomponentindices[c]) & 0x80000000) ? index : in[index];
+		}
+		return;
+	}
+#endif
+
 	for (c = 0; c < numoutputcomponents; c++)
 		if (outputinputcomponentindices[c] & 0x80000000)
 			break;
@@ -1419,6 +1467,30 @@ static void Image_Resample32Lerp(const void *indata, int inwidth, int inheight, 
 				oldy = yi;
 			}
 			j = outwidth - 4;
+#ifdef IMAGE_USE_NEON
+			while(j >= 0)
+			{
+				uint8x16_t a8 = vld1q_u8(resamplerow1);
+				uint8x16_t b8 = vld1q_u8(resamplerow2);
+				int16x8_t a_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(a8)));
+				int16x8_t b_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(b8)));
+				int16x8_t a_hi = vreinterpretq_s16_u16(vmovl_high_u8(a8));
+				int16x8_t b_hi = vreinterpretq_s16_u16(vmovl_high_u8(b8));
+				int16x8_t d_lo = vsubq_s16(b_lo, a_lo);
+				int16x8_t d_hi = vsubq_s16(b_hi, a_hi);
+				int32x4_t r0 = vaddq_s32(vshrq_n_s32(vmulq_n_s32(vmovl_s16(vget_low_s16(d_lo)), lerp), 16), vmovl_s16(vget_low_s16(a_lo)));
+				int32x4_t r1 = vaddq_s32(vshrq_n_s32(vmulq_n_s32(vmovl_high_s16(d_lo), lerp), 16), vmovl_high_s16(a_lo));
+				int32x4_t r2 = vaddq_s32(vshrq_n_s32(vmulq_n_s32(vmovl_s16(vget_low_s16(d_hi)), lerp), 16), vmovl_s16(vget_low_s16(a_hi)));
+				int32x4_t r3 = vaddq_s32(vshrq_n_s32(vmulq_n_s32(vmovl_high_s16(d_hi), lerp), 16), vmovl_high_s16(a_hi));
+				uint16x8_t u_lo = vreinterpretq_u16_s16(vcombine_s16(vmovn_s32(r0), vmovn_s32(r1)));
+				uint16x8_t u_hi = vreinterpretq_u16_s16(vcombine_s16(vmovn_s32(r2), vmovn_s32(r3)));
+				vst1q_u8(out, vcombine_u8(vmovn_u16(u_lo), vmovn_u16(u_hi)));
+				out += 16;
+				resamplerow1 += 16;
+				resamplerow2 += 16;
+				j -= 4;
+			}
+#else
 			while(j >= 0)
 			{
 				LERPBYTE( 0);
@@ -1442,6 +1514,7 @@ static void Image_Resample32Lerp(const void *indata, int inwidth, int inheight, 
 				resamplerow2 += 16;
 				j -= 4;
 			}
+#endif
 			if (j & 2)
 			{
 				LERPBYTE( 0);
