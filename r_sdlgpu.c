@@ -20,6 +20,9 @@ cvar_t r_sdlgpu_ssao_scale = {CVAR_SAVE, "r_sdlgpu_ssao_scale", "0", "SSAO downs
 cvar_t r_sdlgpu_sharpen = {CVAR_SAVE, "r_sdlgpu_sharpen", "0.35", "AMD FidelityFX CAS contrast-adaptive sharpening strength in SDL_GPU (0..1)"};
 cvar_t r_sdlgpu_water = {CVAR_SAVE, "r_sdlgpu_water", "1", "enable animated procedural Fresnel water ripples & specular glints in SDL_GPU"};
 cvar_t r_sdlgpu_shadows = {CVAR_SAVE, "r_sdlgpu_shadows", "1", "enable real-time ground contact shadows under players, flags & items in SDL_GPU"};
+cvar_t r_sdlgpu_relief = {CVAR_SAVE, "r_sdlgpu_relief", "1", "enable 4-step parallax relief mapping using normal-map alpha height in SDL_GPU"};
+cvar_t r_sdlgpu_relief_scale = {CVAR_SAVE, "r_sdlgpu_relief_scale", "0.035", "parallax relief depth scale in SDL_GPU"};
+cvar_t r_sdlgpu_dlight_shadows = {CVAR_SAVE, "r_sdlgpu_dlight_shadows", "1", "enable real-time 6-face cubemap shadows for primary dynamic light in SDL_GPU"};
 cvar_t r_sdlgpu_profile = {0, "r_sdlgpu_profile", "0", "print per-second SDL_GPU frame timing breakdown to console"};
 
 static void SDLGPU_PresetUltra_f(void)
@@ -29,13 +32,15 @@ static void SDLGPU_PresetUltra_f(void)
 	Cvar_SetValueQuick(&r_sdlgpu_bloom_intensity, 0.35f);
 	Cvar_SetValueQuick(&r_sdlgpu_tonemap, 1);
 	Cvar_SetValueQuick(&r_sdlgpu_dlights, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_dlight_shadows, 1);
 	Cvar_SetValueQuick(&r_sdlgpu_ssao, 1);
 	Cvar_SetValueQuick(&r_sdlgpu_ssao_intensity, 0.45f);
 	Cvar_SetValueQuick(&r_sdlgpu_ssao_scale, 0);
 	Cvar_SetValueQuick(&r_sdlgpu_sharpen, 0.35f);
 	Cvar_SetValueQuick(&r_sdlgpu_water, 1);
 	Cvar_SetValueQuick(&r_sdlgpu_shadows, 1);
-	Con_Printf("SDL_GPU preset: ULTRA (4x MSAA, HDR Bloom, SSAO, Dynamic Lights, Water, Shadows, CAS)\n");
+	Cvar_SetValueQuick(&r_sdlgpu_relief, 1);
+	Con_Printf("SDL_GPU preset: ULTRA (4x MSAA, HDR Bloom, SSAO, Relief, Dynamic Light Shadows, Water, Ground Shadows, CAS)\n");
 }
 
 static void SDLGPU_PresetCompetitive_f(void)
@@ -44,10 +49,12 @@ static void SDLGPU_PresetCompetitive_f(void)
 	Cvar_SetValueQuick(&r_sdlgpu_bloom, 0);
 	Cvar_SetValueQuick(&r_sdlgpu_tonemap, 1);
 	Cvar_SetValueQuick(&r_sdlgpu_dlights, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_dlight_shadows, 0);
 	Cvar_SetValueQuick(&r_sdlgpu_ssao, 0);
 	Cvar_SetValueQuick(&r_sdlgpu_sharpen, 0.35f);
 	Cvar_SetValueQuick(&r_sdlgpu_water, 1);
 	Cvar_SetValueQuick(&r_sdlgpu_shadows, 1);
+	Cvar_SetValueQuick(&r_sdlgpu_relief, 0);
 	Con_Printf("SDL_GPU preset: COMPETITIVE (2x MSAA, CAS, Dynamic Lights, Ground Shadows — max FPS & clarity)\n");
 }
 
@@ -61,6 +68,7 @@ void SDLGPU_RegisterCvars(void)
 	Cvar_RegisterVariable(&r_sdlgpu_bloom_threshold);
 	Cvar_RegisterVariable(&r_sdlgpu_tonemap);
 	Cvar_RegisterVariable(&r_sdlgpu_dlights);
+	Cvar_RegisterVariable(&r_sdlgpu_dlight_shadows);
 	Cvar_RegisterVariable(&r_sdlgpu_ssao);
 	Cvar_RegisterVariable(&r_sdlgpu_ssao_intensity);
 	Cvar_RegisterVariable(&r_sdlgpu_ssao_radius);
@@ -68,6 +76,8 @@ void SDLGPU_RegisterCvars(void)
 	Cvar_RegisterVariable(&r_sdlgpu_sharpen);
 	Cvar_RegisterVariable(&r_sdlgpu_water);
 	Cvar_RegisterVariable(&r_sdlgpu_shadows);
+	Cvar_RegisterVariable(&r_sdlgpu_relief);
+	Cvar_RegisterVariable(&r_sdlgpu_relief_scale);
 	Cvar_RegisterVariable(&r_sdlgpu_profile);
 	Cmd_AddCommand("r_sdlgpu_preset_ultra", SDLGPU_PresetUltra_f, "apply high-fidelity Metal graphics preset");
 	Cmd_AddCommand("r_sdlgpu_preset_competitive", SDLGPU_PresetCompetitive_f, "apply high-FPS competitive Metal graphics preset");
@@ -279,6 +289,13 @@ typedef struct sdlgpu_state_s
 	SDL_GPUGraphicsPipeline *pso_ssao;
 	SDL_GPUGraphicsPipeline *pso_ssao_blur;
 	SDL_GPUGraphicsPipeline *pso_composite;
+
+	// Real-time 6-face cubemap shadow map for primary dynamic light
+	SDL_GPUTexture *shadow_cube;
+	SDL_GPUShader *shadow_vert_shader;
+	SDL_GPUShader *shadow_frag_shader;
+	SDL_GPUGraphicsPipeline *pso_shadow_dyn;
+	SDL_GPUGraphicsPipeline *pso_shadow_static;
 
 	// Per-frame dynamic point lights (forward+ single pass)
 	sdlgpu_dlight_u_t dlights;
@@ -907,6 +924,52 @@ static qboolean SDLGPU_EnsureHDRTargets(Uint32 w, Uint32 h)
 	return true;
 }
 
+static SDL_GPUGraphicsPipeline *SDLGPU_CreateShadowPSO(qboolean static_vb)
+{
+	SDL_GPUGraphicsPipelineCreateInfo pinfo;
+	SDL_GPUVertexBufferDescription vbdesc;
+	SDL_GPUVertexAttribute vattr;
+
+	memset(&pinfo, 0, sizeof(pinfo));
+	pinfo.vertex_shader = gpu.shadow_vert_shader;
+	pinfo.fragment_shader = gpu.shadow_frag_shader;
+	pinfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+
+	memset(&vbdesc, 0, sizeof(vbdesc));
+	vbdesc.slot = 0;
+	vbdesc.pitch = static_vb ? 12u : (Uint32)sizeof(sdlgpu_vertex_t);
+	vbdesc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+	memset(&vattr, 0, sizeof(vattr));
+	vattr.location = 0;
+	vattr.buffer_slot = 0;
+	vattr.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+	vattr.offset = static_vb ? 0u : (Uint32)offsetof(sdlgpu_vertex_t, pos);
+
+	pinfo.vertex_input_state.vertex_buffer_descriptions = &vbdesc;
+	pinfo.vertex_input_state.num_vertex_buffers = 1;
+	pinfo.vertex_input_state.vertex_attributes = &vattr;
+	pinfo.vertex_input_state.num_vertex_attributes = 1;
+
+	pinfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+	pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+	pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+	pinfo.rasterizer_state.enable_depth_clip = true;
+	pinfo.rasterizer_state.enable_depth_bias = true;
+	pinfo.rasterizer_state.depth_bias_constant_factor = 1.5f;
+	pinfo.rasterizer_state.depth_bias_slope_factor = 2.0f;
+
+	pinfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	pinfo.depth_stencil_state.enable_depth_test = true;
+	pinfo.depth_stencil_state.enable_depth_write = true;
+	pinfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+
+	pinfo.target_info.num_color_targets = 0;
+	pinfo.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+	pinfo.target_info.has_depth_stencil_target = true;
+
+	return SDL_CreateGPUGraphicsPipeline(gpu.device, &pinfo);
+}
+
 static SDL_GPUGraphicsPipeline *SDLGPU_CreatePostPSO(SDL_GPUShader *frag, SDL_GPUTextureFormat target_fmt)
 {
 	SDL_GPUGraphicsPipelineCreateInfo pinfo;
@@ -1009,9 +1072,34 @@ qboolean SDLGPU_Init(void *sdl_window, int width, int height, qboolean vsync)
 	gpu.vert_shaders[SDLGPU_SHADER_GENERIC] = SDLGPU_CompileMSL(sdlgpu_msl_generic_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
 	gpu.frag_shaders[SDLGPU_SHADER_GENERIC] = SDLGPU_CompileMSL(sdlgpu_msl_generic_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
 	gpu.vert_shaders[SDLGPU_SHADER_SURFACE] = SDLGPU_CompileMSL(sdlgpu_msl_surface_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
-	gpu.frag_shaders[SDLGPU_SHADER_SURFACE] = SDLGPU_CompileMSL(sdlgpu_msl_surface_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 8, 2);
+	gpu.frag_shaders[SDLGPU_SHADER_SURFACE] = SDLGPU_CompileMSL(sdlgpu_msl_surface_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 9, 2);
 	gpu.vert_shaders[SDLGPU_SHADER_DEPTH]   = SDLGPU_CompileMSL(sdlgpu_msl_depth_vert,   SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
 	gpu.frag_shaders[SDLGPU_SHADER_DEPTH]   = SDLGPU_CompileMSL(sdlgpu_msl_depth_frag,   SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
+
+	// Compile depth-only cubemap shadow pass & create 256x256x6 D32_FLOAT shadow cube
+	gpu.shadow_vert_shader = SDLGPU_CompileMSL(sdlgpu_msl_shadow_vert, SDL_GPU_SHADERSTAGE_VERTEX,   0, 1);
+	gpu.shadow_frag_shader = SDLGPU_CompileMSL(sdlgpu_msl_shadow_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
+	if (gpu.shadow_vert_shader && gpu.shadow_frag_shader &&
+		SDL_GPUTextureSupportsFormat(gpu.device, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTURETYPE_CUBE,
+			SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))
+	{
+		SDL_GPUTextureCreateInfo sinfo;
+		memset(&sinfo, 0, sizeof(sinfo));
+		sinfo.type = SDL_GPU_TEXTURETYPE_CUBE;
+		sinfo.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+		sinfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+		sinfo.width = 256;
+		sinfo.height = 256;
+		sinfo.layer_count_or_depth = 6;
+		sinfo.num_levels = 1;
+		sinfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+		gpu.shadow_cube = SDL_CreateGPUTexture(gpu.device, &sinfo);
+		if (gpu.shadow_cube)
+		{
+			gpu.pso_shadow_dyn    = SDLGPU_CreateShadowPSO(false);
+			gpu.pso_shadow_static = SDLGPU_CreateShadowPSO(true);
+		}
+	}
 
 	if (!gpu.vert_shaders[SDLGPU_SHADER_GENERIC] || !gpu.frag_shaders[SDLGPU_SHADER_GENERIC] ||
 		!gpu.vert_shaders[SDLGPU_SHADER_SURFACE] || !gpu.frag_shaders[SDLGPU_SHADER_SURFACE] ||
@@ -1158,6 +1246,11 @@ void SDLGPU_Shutdown(void)
 		if (gpu.pso_ssao)            SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.pso_ssao);
 		if (gpu.pso_ssao_blur)       SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.pso_ssao_blur);
 		if (gpu.pso_composite)       SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.pso_composite);
+		if (gpu.pso_shadow_dyn)      SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.pso_shadow_dyn);
+		if (gpu.pso_shadow_static)   SDL_ReleaseGPUGraphicsPipeline(gpu.device, gpu.pso_shadow_static);
+		if (gpu.shadow_vert_shader)  SDL_ReleaseGPUShader(gpu.device, gpu.shadow_vert_shader);
+		if (gpu.shadow_frag_shader)  SDL_ReleaseGPUShader(gpu.device, gpu.shadow_frag_shader);
+		if (gpu.shadow_cube)         SDL_ReleaseGPUTexture(gpu.device, gpu.shadow_cube);
 		if (gpu.post_vert_shader)    SDL_ReleaseGPUShader(gpu.device, gpu.post_vert_shader);
 		if (gpu.post_bright_frag)    SDL_ReleaseGPUShader(gpu.device, gpu.post_bright_frag);
 		if (gpu.post_blur_frag)      SDL_ReleaseGPUShader(gpu.device, gpu.post_blur_frag);
@@ -2006,6 +2099,173 @@ static void SDLGPU_UploadPendingBuffers(SDL_GPUCommandBuffer *cmdbuf)
 	}
 }
 
+static void SDLGPU_MulMat4ColMajor(float out[16], const float a[16], const float b[16])
+{
+	int c, r;
+	for (c = 0; c < 4; c++)
+	{
+		for (r = 0; r < 4; r++)
+		{
+			out[c * 4 + r] =
+				a[0 * 4 + r] * b[c * 4 + 0] +
+				a[1 * 4 + r] * b[c * 4 + 1] +
+				a[2 * 4 + r] * b[c * 4 + 2] +
+				a[3 * 4 + r] * b[c * 4 + 3];
+		}
+	}
+}
+
+static void SDLGPU_RenderShadowCube(SDL_GPUCommandBuffer *cmdbuf)
+{
+	static const float face_right[6][3] = {
+		{ 0.0f,  0.0f, -1.0f}, // +X
+		{ 0.0f,  0.0f,  1.0f}, // -X
+		{ 1.0f,  0.0f,  0.0f}, // +Y
+		{ 1.0f,  0.0f,  0.0f}, // -Y
+		{ 1.0f,  0.0f,  0.0f}, // +Z
+		{-1.0f,  0.0f,  0.0f}  // -Z
+	};
+	static const float face_up[6][3] = {
+		{ 0.0f,  1.0f,  0.0f}, // +X
+		{ 0.0f,  1.0f,  0.0f}, // -X
+		{ 0.0f,  0.0f, -1.0f}, // +Y
+		{ 0.0f,  0.0f,  1.0f}, // -Y
+		{ 0.0f,  1.0f,  0.0f}, // +Z
+		{ 0.0f,  1.0f,  0.0f}  // -Z
+	};
+	static const float face_fwd[6][3] = {
+		{ 1.0f,  0.0f,  0.0f}, // +X
+		{-1.0f,  0.0f,  0.0f}, // -X
+		{ 0.0f,  1.0f,  0.0f}, // +Y
+		{ 0.0f, -1.0f,  0.0f}, // -Y
+		{ 0.0f,  0.0f,  1.0f}, // +Z
+		{ 0.0f,  0.0f, -1.0f}  // -Z
+	};
+	float lx = gpu.dlights.pos_radius[0][0];
+	float ly = gpu.dlights.pos_radius[0][1];
+	float lz = gpu.dlights.pos_radius[0][2];
+	float lrad = gpu.dlights.pos_radius[0][3];
+	float nearz = 4.0f;
+	float farz = (lrad > 16.0f) ? lrad : 16.0f;
+	float A = farz / (farz - nearz);
+	float B = -(farz * nearz) / (farz - nearz);
+	SDL_GPUViewport vp;
+	SDL_Rect sc;
+	int face, i;
+
+	if (!gpu.shadow_cube || !gpu.pso_shadow_dyn || !gpu.pso_shadow_static)
+		return;
+
+	memset(&vp, 0, sizeof(vp));
+	vp.w = 256.0f;
+	vp.h = 256.0f;
+	vp.min_depth = 0.0f;
+	vp.max_depth = 1.0f;
+	sc.x = 0; sc.y = 0; sc.w = 256; sc.h = 256;
+
+	for (face = 0; face < 6; face++)
+	{
+		SDL_GPUDepthStencilTargetInfo dtarget;
+		SDL_GPURenderPass *spass;
+		SDL_GPUGraphicsPipeline *bound_pso = NULL;
+		SDL_GPUBuffer *bound_vb = NULL;
+		Uint32 bound_vb_off = 0;
+		SDL_GPUBuffer *bound_ib = NULL;
+		Uint32 bound_ib_off = 0;
+		int bound_ib_type = -1;
+		float vp_mat[16];
+		const float *r = face_right[face];
+		const float *u = face_up[face];
+		const float *f = face_fwd[face];
+		float dr = -(r[0] * lx + r[1] * ly + r[2] * lz);
+		float du = -(u[0] * lx + u[1] * ly + u[2] * lz);
+		float df = -(f[0] * lx + f[1] * ly + f[2] * lz);
+
+		vp_mat[0]  = r[0];     vp_mat[4]  = r[1];     vp_mat[8]  = r[2];     vp_mat[12] = dr;
+		vp_mat[1]  = u[0];     vp_mat[5]  = u[1];     vp_mat[9]  = u[2];     vp_mat[13] = du;
+		vp_mat[2]  = A * f[0]; vp_mat[6]  = A * f[1]; vp_mat[10] = A * f[2]; vp_mat[14] = A * df + B;
+		vp_mat[3]  = f[0];     vp_mat[7]  = f[1];     vp_mat[11] = f[2];     vp_mat[15] = df;
+
+		memset(&dtarget, 0, sizeof(dtarget));
+		dtarget.texture = gpu.shadow_cube;
+		dtarget.layer = (Uint32)face;
+		dtarget.clear_depth = 1.0f;
+		dtarget.load_op = SDL_GPU_LOADOP_CLEAR;
+		dtarget.store_op = SDL_GPU_STOREOP_STORE;
+		dtarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+		dtarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+
+		spass = SDL_BeginGPURenderPass(cmdbuf, NULL, 0, &dtarget);
+		if (!spass)
+			continue;
+
+		SDL_SetGPUViewport(spass, &vp);
+		SDL_SetGPUScissor(spass, &sc);
+
+		for (i = 0; i < gpu.num_cmds; i++)
+		{
+			sdlgpu_cmd_t *c = &gpu.cmds[i];
+			SDL_GPUGraphicsPipeline *want_pso;
+			SDL_GPUBuffer *want_vb;
+			Uint32 want_vb_off;
+			SDL_GPUBuffer *want_ib;
+			Uint32 want_ib_off;
+			int ib_type;
+			float mvp[16];
+
+			if (c->type == SDLGPU_CMD_POSTPROCESS)
+				break;
+			if (c->type != SDLGPU_CMD_DRAW || c->pso_key.shader != SDLGPU_SHADER_SURFACE)
+				continue;
+			if (c->pso_key.blend_enable != 0 || c->pso_key.depth_write == 0)
+				continue;
+
+			want_pso = (c->pso_key.stream_layout == 0) ? gpu.pso_shadow_dyn : gpu.pso_shadow_static;
+			if (want_pso != bound_pso)
+			{
+				SDL_BindGPUGraphicsPipeline(spass, want_pso);
+				bound_pso = want_pso;
+			}
+
+			want_vb = (c->pso_key.stream_layout == 0) ? gpu.vbuf : c->static_vbs[0];
+			want_vb_off = (c->pso_key.stream_layout == 0) ? 0u : c->static_vb_offsets[0];
+			if (want_vb != bound_vb || want_vb_off != bound_vb_off)
+			{
+				SDL_GPUBufferBinding vbind;
+				vbind.buffer = want_vb;
+				vbind.offset = want_vb_off;
+				SDL_BindGPUVertexBuffers(spass, 0, &vbind, 1);
+				bound_vb = want_vb;
+				bound_vb_off = want_vb_off;
+			}
+
+			want_ib = c->static_ib ? c->static_ib : gpu.ibuf;
+			want_ib_off = c->static_ib ? c->static_ib_offset : 0u;
+			ib_type = c->use_index32 ? 1 : 0;
+			if (want_ib != bound_ib || want_ib_off != bound_ib_off || ib_type != bound_ib_type)
+			{
+				SDL_GPUBufferBinding ibind;
+				ibind.buffer = want_ib;
+				ibind.offset = want_ib_off;
+				SDL_BindGPUIndexBuffer(spass, &ibind, ib_type ? SDL_GPU_INDEXELEMENTSIZE_32BIT : SDL_GPU_INDEXELEMENTSIZE_16BIT);
+				bound_ib = want_ib;
+				bound_ib_off = want_ib_off;
+				bound_ib_type = ib_type;
+			}
+
+			SDLGPU_MulMat4ColMajor(mvp, vp_mat, c->u.surface.v.model_matrix);
+			SDL_PushGPUVertexUniformData(cmdbuf, 0, mvp, sizeof(mvp));
+			SDL_DrawGPUIndexedPrimitives(spass, c->num_indices, 1, c->first_index, c->vertex_offset, 0);
+		}
+
+		SDL_EndGPURenderPass(spass);
+	}
+
+	gpu.dlights.shadow_meta[1] = 1.0f;
+	gpu.dlights.shadow_meta[2] = nearz;
+	gpu.dlights.shadow_meta[3] = farz;
+}
+
 static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *color_target, SDL_GPUTexture *depth_target, Uint32 target_w, Uint32 target_h, float scale_x, float scale_y)
 {
 	SDL_GPURenderPass *pass = NULL;
@@ -2049,6 +2309,10 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 	}
 	if (has_postprocess && SDLGPU_EnsureHDRTargets(target_w, target_h))
 		in_hdr_3d = true;
+
+	gpu.dlights.shadow_meta[1] = 0.0f;
+	if (in_hdr_3d && r_sdlgpu_dlight_shadows.integer && gpu.dlights.meta[0] >= 1.0f)
+		SDLGPU_RenderShadowCube(cmdbuf);
 
 	for (i = 0; i < gpu.num_cmds; i++)
 	{
@@ -2545,7 +2809,7 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 					SDL_PushGPUFragmentUniformData(cmdbuf, 1, &gpu.dlights, sizeof(gpu.dlights));
 					dlights_pushed = true;
 				}
-				if (bound_tex_count != 8 ||
+				if (bound_tex_count != 9 ||
 					bound_tex[0] != c->tex_slots[0] ||
 					bound_tex[1] != c->tex_slots[1] ||
 					bound_tex[2] != c->tex_slots[2] ||
@@ -2555,15 +2819,17 @@ static void SDLGPU_ReplayCommands(SDL_GPUCommandBuffer *cmdbuf, SDL_GPUTexture *
 					bound_tex[6] != c->tex_slots[6] ||
 					bound_tex[7] != c->tex_slots[7])
 				{
-					SDL_GPUTextureSamplerBinding binds[8];
+					SDL_GPUTextureSamplerBinding binds[9];
 					int k;
 					for (k = 0; k < 8; k++)
 					{
 						binds[k] = SDLGPU_ResolveBinding(c->tex_slots[k]);
 						bound_tex[k] = c->tex_slots[k];
 					}
-					SDL_BindGPUFragmentSamplers(pass, 0, binds, 8);
-					bound_tex_count = 8;
+					binds[8].texture = gpu.shadow_cube ? gpu.shadow_cube : gpu.textures[gpu.white_texnum].texture;
+					binds[8].sampler = gpu.samplers[2]; // nearest + clamp for D32_FLOAT depth cube
+					SDL_BindGPUFragmentSamplers(pass, 0, binds, 9);
+					bound_tex_count = 9;
 				}
 			}
 			else

@@ -2327,11 +2327,13 @@ void R_SetupShader_Surface(const vec3_t lightcolorbase, qboolean modellighting, 
 			sp.eye_pos[2] = rsurface.localvieworigin[2];
 			sp.eye_pos[3] = 1.0f;
 
-			// Normal mapping, gloss/specular, and Q3BSP deluxemapping
+			// Normal mapping, parallax relief, gloss/specular, and Q3BSP deluxemapping
 			if (rsurface.texture->nmaptexture && rsurface.texture->nmaptexture != r_texture_blanknormalmap)
 			{
 				sp.tex_normal = R_GetTexture(rsurface.texture->nmaptexture);
 				sp.spec_params[2] = 1.0f;
+				if (r_sdlgpu_relief.integer && (R_TextureFlags(rsurface.texture->nmaptexture) & TEXF_ALPHA))
+					sp.fog_params[3] = bound(0.0f, r_sdlgpu_relief_scale.value, 0.12f);
 			}
 			if (rsurface.texture->glosstexture && r_shadow_gloss.integer > 0)
 			{
@@ -6416,16 +6418,26 @@ void R_RenderScene(int fbo, rtexture_t *depthtexture, rtexture_t *colortexture)
 		int dl_count = 0;
 		if (r_sdlgpu_dlights.integer)
 		{
-			int li;
+			int li, best_idx = -1;
+			float best_score = -1.0f;
 			for (li = 0; li < r_refdef.scene.numlights && dl_count < SDLGPU_MAX_DLIGHTS; li++)
 			{
 				const rtlight_t *l = r_refdef.scene.lights[li];
-				float intensity;
+				float intensity, dist2, score;
+				vec3_t dv;
 				if (!l || l->radius <= 1.0f)
 					continue;
 				intensity = l->color[0] + l->color[1] + l->color[2];
 				if (intensity <= 0.01f)
 					continue;
+				VectorSubtract(l->shadoworigin, r_refdef.view.origin, dv);
+				dist2 = VectorLength2(dv) + 10000.0f;
+				score = (intensity * l->radius) / dist2;
+				if (score > best_score)
+				{
+					best_score = score;
+					best_idx = dl_count;
+				}
 				dl_pos_r[dl_count * 4 + 0] = l->shadoworigin[0];
 				dl_pos_r[dl_count * 4 + 1] = l->shadoworigin[1];
 				dl_pos_r[dl_count * 4 + 2] = l->shadoworigin[2];
@@ -6435,6 +6447,16 @@ void R_RenderScene(int fbo, rtexture_t *depthtexture, rtexture_t *colortexture)
 				dl_col[dl_count * 4 + 2] = min(l->color[2] * r_refdef.view.colorscale * 0.85f, 3.0f);
 				dl_col[dl_count * 4 + 3] = 1.0f;
 				dl_count++;
+			}
+			// Swap most prominent dynamic light into slot 0 for real-time cubemap shadow casting
+			if (best_idx > 0)
+			{
+				int c;
+				for (c = 0; c < 4; c++)
+				{
+					float tmp = dl_pos_r[c]; dl_pos_r[c] = dl_pos_r[best_idx * 4 + c]; dl_pos_r[best_idx * 4 + c] = tmp;
+					tmp = dl_col[c]; dl_col[c] = dl_col[best_idx * 4 + c]; dl_col[best_idx * 4 + c] = tmp;
+				}
 			}
 		}
 		SDLGPU_SetDynamicLights(dl_count, dl_pos_r, dl_col);
