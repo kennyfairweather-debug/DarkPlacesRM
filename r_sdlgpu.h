@@ -13,6 +13,8 @@ typedef enum sdlgpu_shader_e
 	SDLGPU_SHADER_COUNT   = 3
 } sdlgpu_shader_t;
 
+#define SDLGPU_MAX_DLIGHTS 16
+
 typedef struct sdlgpu_surface_params_s
 {
 	float color_ambient[4];   // rgb = ambient, a = alpha
@@ -26,8 +28,9 @@ typedef struct sdlgpu_surface_params_s
 	float eye_pos[4];
 	float fog_params[4];      // x = fograngerecip, y = has_fog
 	float spec_params[4];     // x = specular_scale, y = specular_power, z = has_normal, w = has_gloss
-	float deluxe_params[4];   // x = has_deluxe, y = deluxe_modelspace, z = glow_hdr_boost, w = unused
+	float deluxe_params[4];   // x = has_deluxe, y = deluxe_modelspace, z = glow_hdr_boost, w = write_depth_alpha
 	float texmatrix[16];
+	float modelmatrix[16];
 	int tex_color;
 	int tex_lightmap;
 	int tex_glow;
@@ -45,8 +48,16 @@ extern cvar_t r_sdlgpu_bloom;
 extern cvar_t r_sdlgpu_bloom_intensity;
 extern cvar_t r_sdlgpu_bloom_threshold;
 extern cvar_t r_sdlgpu_tonemap;
+extern cvar_t r_sdlgpu_dlights;
+extern cvar_t r_sdlgpu_ssao;
+extern cvar_t r_sdlgpu_ssao_intensity;
+extern cvar_t r_sdlgpu_ssao_radius;
+extern cvar_t r_sdlgpu_sharpen;
 
 void SDLGPU_RegisterCvars(void);
+
+// Dynamic point lights (called once per 3D frame from R_RenderScene)
+void SDLGPU_SetDynamicLights(int count, const float *pos_radius4f, const float *color4f);
 
 // Device & swapchain lifecycle (called from vid_sdl.c)
 qboolean SDLGPU_Init(void *sdl_window, int width, int height, qboolean vsync);

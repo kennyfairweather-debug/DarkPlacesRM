@@ -2347,6 +2347,7 @@ void R_SetupShader_Surface(const vec3_t lightcolorbase, qboolean modellighting, 
 			sp.deluxe_params[2] = max(1.0f, r_hdr_glowintensity.value * 1.4f);
 
 			Matrix4x4_ToArrayFloatGL(&rsurface.texture->currenttexmatrix, sp.texmatrix);
+			Matrix4x4_ToArrayFloatGL(&rsurface.matrix, sp.modelmatrix);
 
 			SDLGPU_SetupSurface(&sp);
 		}
@@ -6393,6 +6394,39 @@ void R_RenderScene(int fbo, rtexture_t *depthtexture, rtexture_t *colortexture)
 
 	if (r_timereport_active)
 		R_TimeReport("beginscene");
+
+#ifdef DP_SDL3
+	if (vid.renderpath == RENDERPATH_SDLGPU)
+	{
+		float dl_pos_r[SDLGPU_MAX_DLIGHTS * 4];
+		float dl_col[SDLGPU_MAX_DLIGHTS * 4];
+		int dl_count = 0;
+		if (r_sdlgpu_dlights.integer)
+		{
+			int li;
+			for (li = 0; li < r_refdef.scene.numlights && dl_count < SDLGPU_MAX_DLIGHTS; li++)
+			{
+				const rtlight_t *l = r_refdef.scene.lights[li];
+				float intensity;
+				if (!l || l->radius <= 1.0f)
+					continue;
+				intensity = l->color[0] + l->color[1] + l->color[2];
+				if (intensity <= 0.01f)
+					continue;
+				dl_pos_r[dl_count * 4 + 0] = l->shadoworigin[0];
+				dl_pos_r[dl_count * 4 + 1] = l->shadoworigin[1];
+				dl_pos_r[dl_count * 4 + 2] = l->shadoworigin[2];
+				dl_pos_r[dl_count * 4 + 3] = l->radius;
+				dl_col[dl_count * 4 + 0] = l->color[0] * r_refdef.view.colorscale * 1.25f;
+				dl_col[dl_count * 4 + 1] = l->color[1] * r_refdef.view.colorscale * 1.25f;
+				dl_col[dl_count * 4 + 2] = l->color[2] * r_refdef.view.colorscale * 1.25f;
+				dl_col[dl_count * 4 + 3] = 1.0f;
+				dl_count++;
+			}
+		}
+		SDLGPU_SetDynamicLights(dl_count, dl_pos_r, dl_col);
+	}
+#endif
 
 	if (r_water.integer && r_refdef.scene.worldmodel && r_refdef.scene.worldmodel->brushq3.num_fogs > 0 && !r_fb.water.renderingscene)
 	{
