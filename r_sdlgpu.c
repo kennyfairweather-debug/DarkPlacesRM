@@ -4,6 +4,10 @@
 #include <SDL3/SDL.h>
 #include "r_sdlgpu.h"
 #include "r_sdlgpu_shaders.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define SDLGPU_USE_NEON 1
+#endif
 
 cvar_t vid_sdlgpu = {CVAR_SAVE, "vid_sdlgpu", "1", "use SDL3 SDL_GPU native renderer (Metal/Vulkan/D3D12) instead of OpenGL"};
 cvar_t vid_sdlgpu_hidpi = {CVAR_SAVE, "vid_sdlgpu_hidpi", "1", "enable Retina / HiDPI native pixel density for SDL_GPU window"};
@@ -1695,6 +1699,32 @@ void SDLGPU_Draw(
 		const float *np = (const float *)normal_ptr + (size_t)firstvertex * 3;
 		const float *tp = (const float *)uv0_ptr + (size_t)firstvertex * 2;
 		const float *lp = uv1_ptr ? ((const float *)uv1_ptr + (size_t)firstvertex * 2) : NULL;
+#ifdef SDLGPU_USE_NEON
+		float32x4_t vcolor = vld1q_f32(gpu.color4f);
+		if (lp)
+		{
+			for (i = 0; i < numvertices; i++)
+			{
+				dstv[i].pos[0] = vp[0]; dstv[i].pos[1] = vp[1]; dstv[i].pos[2] = vp[2]; vp += 3;
+				dstv[i].normal[0] = np[0]; dstv[i].normal[1] = np[1]; dstv[i].normal[2] = np[2]; np += 3;
+				vst1q_f32(dstv[i].color, vcolor);
+				vst1q_f32(dstv[i].uv0, vcombine_f32(vld1_f32(tp), vld1_f32(lp)));
+				tp += 2; lp += 2;
+			}
+		}
+		else
+		{
+			float32x2_t vzero2 = vdup_n_f32(0.0f);
+			for (i = 0; i < numvertices; i++)
+			{
+				dstv[i].pos[0] = vp[0]; dstv[i].pos[1] = vp[1]; dstv[i].pos[2] = vp[2]; vp += 3;
+				dstv[i].normal[0] = np[0]; dstv[i].normal[1] = np[1]; dstv[i].normal[2] = np[2]; np += 3;
+				vst1q_f32(dstv[i].color, vcolor);
+				vst1q_f32(dstv[i].uv0, vcombine_f32(vld1_f32(tp), vzero2));
+				tp += 2;
+			}
+		}
+#else
 		const float cr = gpu.color4f[0], cg = gpu.color4f[1], cb = gpu.color4f[2], ca = gpu.color4f[3];
 		if (lp)
 		{
@@ -1718,6 +1748,7 @@ void SDLGPU_Draw(
 				dstv[i].uv1[0] = 0.0f; dstv[i].uv1[1] = 0.0f;
 			}
 		}
+#endif
 	}
 	else if (gpu.current_shader == SDLGPU_SHADER_GENERIC && !normal_ptr && !uv1_ptr && color_ptr && uv0_ptr &&
 		vertex_stride == 36 && color_stride == 36 && uv0_stride == 36 &&
@@ -1727,6 +1758,18 @@ void SDLGPU_Draw(
 		const unsigned char *vp = (const unsigned char *)vertex_ptr + (size_t)firstvertex * 36;
 		const unsigned char *cp = (const unsigned char *)color_ptr  + (size_t)firstvertex * 36;
 		const unsigned char *tp = (const unsigned char *)uv0_ptr    + (size_t)firstvertex * 36;
+#ifdef SDLGPU_USE_NEON
+		float32x2_t vzero2 = vdup_n_f32(0.0f);
+		for (i = 0; i < numvertices; i++)
+		{
+			const float *v = (const float *)vp;
+			dstv[i].pos[0] = v[0]; dstv[i].pos[1] = v[1]; dstv[i].pos[2] = v[2];
+			dstv[i].normal[0] = 0.0f; dstv[i].normal[1] = 0.0f; dstv[i].normal[2] = 1.0f;
+			vst1q_f32(dstv[i].color, vld1q_f32((const float *)cp));
+			vst1q_f32(dstv[i].uv0, vcombine_f32(vld1_f32((const float *)tp), vzero2));
+			vp += 36; cp += 36; tp += 36;
+		}
+#else
 		for (i = 0; i < numvertices; i++)
 		{
 			const float *v = (const float *)vp;
@@ -1739,6 +1782,7 @@ void SDLGPU_Draw(
 			dstv[i].uv1[0] = 0.0f; dstv[i].uv1[1] = 0.0f;
 			vp += 36; cp += 36; tp += 36;
 		}
+#endif
 	}
 	else if (gpu.current_shader == SDLGPU_SHADER_DEPTH && vertex_stride == 12)
 	{
@@ -1835,13 +1879,38 @@ void SDLGPU_Draw(
 			if (firstvertex == 0)
 				memcpy(dsti, element3i, num_indices * sizeof(Uint32));
 			else
+			{
+#ifdef SDLGPU_USE_NEON
+				uint32x4_t vfirst = vdupq_n_u32((Uint32)firstvertex);
+				for (i = 0; i + 8 <= (int)num_indices; i += 8)
+				{
+					vst1q_u32(dsti + i,     vsubq_u32(vld1q_u32((const Uint32 *)(element3i + i)),     vfirst));
+					vst1q_u32(dsti + i + 4, vsubq_u32(vld1q_u32((const Uint32 *)(element3i + i + 4)), vfirst));
+				}
+				for (; i < (int)num_indices; i++)
+					dsti[i] = (Uint32)(element3i[i] - firstvertex);
+#else
 				for (i = 0; i < (int)num_indices; i++)
 					dsti[i] = (Uint32)(element3i[i] - firstvertex);
+#endif
+			}
 		}
 		else if (element3s)
 		{
+#ifdef SDLGPU_USE_NEON
+			uint32x4_t vfirst = vdupq_n_u32((Uint32)firstvertex);
+			for (i = 0; i + 8 <= (int)num_indices; i += 8)
+			{
+				uint16x8_t s = vld1q_u16(element3s + i);
+				vst1q_u32(dsti + i,     vsubq_u32(vmovl_u16(vget_low_u16(s)), vfirst));
+				vst1q_u32(dsti + i + 4, vsubq_u32(vmovl_high_u16(s),          vfirst));
+			}
+			for (; i < (int)num_indices; i++)
+				dsti[i] = (Uint32)((int)element3s[i] - firstvertex);
+#else
 			for (i = 0; i < (int)num_indices; i++)
 				dsti[i] = (Uint32)((int)element3s[i] - firstvertex);
+#endif
 		}
 		else
 		{
@@ -1857,13 +1926,35 @@ void SDLGPU_Draw(
 			if (firstvertex == 0)
 				memcpy(dsti, element3s, num_indices * sizeof(Uint16));
 			else
+			{
+#ifdef SDLGPU_USE_NEON
+				uint16x8_t vfirst16 = vdupq_n_u16((Uint16)firstvertex);
+				for (i = 0; i + 8 <= (int)num_indices; i += 8)
+					vst1q_u16(dsti + i, vsubq_u16(vld1q_u16(element3s + i), vfirst16));
+				for (; i < (int)num_indices; i++)
+					dsti[i] = (Uint16)((int)element3s[i] - firstvertex);
+#else
 				for (i = 0; i < (int)num_indices; i++)
 					dsti[i] = (Uint16)((int)element3s[i] - firstvertex);
+#endif
+			}
 		}
 		else if (element3i)
 		{
+#ifdef SDLGPU_USE_NEON
+			uint32x4_t vfirst = vdupq_n_u32((Uint32)firstvertex);
+			for (i = 0; i + 8 <= (int)num_indices; i += 8)
+			{
+				uint32x4_t lo = vsubq_u32(vld1q_u32((const Uint32 *)(element3i + i)),     vfirst);
+				uint32x4_t hi = vsubq_u32(vld1q_u32((const Uint32 *)(element3i + i + 4)), vfirst);
+				vst1q_u16(dsti + i, vmovn_high_u32(vmovn_u32(lo), hi));
+			}
+			for (; i < (int)num_indices; i++)
+				dsti[i] = (Uint16)(element3i[i] - firstvertex);
+#else
 			for (i = 0; i < (int)num_indices; i++)
 				dsti[i] = (Uint16)(element3i[i] - firstvertex);
+#endif
 		}
 		else
 		{

@@ -4,6 +4,10 @@
 #include "jpeg.h"
 #include "image_png.h"
 #include "r_shadow.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define IMAGE_USE_NEON 1
+#endif
 
 int		image_width;
 int		image_height;
@@ -1569,7 +1573,23 @@ void Image_MipReduce32(const unsigned char *in, unsigned char *out, int *width, 
 			*height >>= 1;
 			for (y = 0;y < *height;y++, inrow += nextrow * 2)
 			{
-				for (in = inrow, x = 0;x < *width;x++)
+				in = inrow;
+				x = 0;
+#ifdef IMAGE_USE_NEON
+				for (; x + 4 <= *width; x += 4, in += 32, out += 16)
+				{
+					uint32x4x2_t r0 = vld2q_u32((const uint32_t *)in);
+					uint32x4x2_t r1 = vld2q_u32((const uint32_t *)(in + nextrow));
+					uint8x16_t a0 = vreinterpretq_u8_u32(r0.val[0]);
+					uint8x16_t a1 = vreinterpretq_u8_u32(r0.val[1]);
+					uint8x16_t b0 = vreinterpretq_u8_u32(r1.val[0]);
+					uint8x16_t b1 = vreinterpretq_u8_u32(r1.val[1]);
+					uint16x8_t lo = vaddq_u16(vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)), vaddl_u8(vget_low_u8(b0), vget_low_u8(b1)));
+					uint16x8_t hi = vaddq_u16(vaddl_high_u8(a0, a1), vaddl_high_u8(b0, b1));
+					vst1q_u8(out, vcombine_u8(vshrn_n_u16(lo, 2), vshrn_n_u16(hi, 2)));
+				}
+#endif
+				for (;x < *width;x++)
 				{
 					out[0] = (unsigned char) ((in[0] + in[4] + in[nextrow  ] + in[nextrow+4]) >> 2);
 					out[1] = (unsigned char) ((in[1] + in[5] + in[nextrow+1] + in[nextrow+5]) >> 2);
@@ -1585,7 +1605,16 @@ void Image_MipReduce32(const unsigned char *in, unsigned char *out, int *width, 
 			// reduce width
 			for (y = 0;y < *height;y++, inrow += nextrow)
 			{
-				for (in = inrow, x = 0;x < *width;x++)
+				in = inrow;
+				x = 0;
+#ifdef IMAGE_USE_NEON
+				for (; x + 4 <= *width; x += 4, in += 32, out += 16)
+				{
+					uint32x4x2_t r0 = vld2q_u32((const uint32_t *)in);
+					vst1q_u8(out, vhaddq_u8(vreinterpretq_u8_u32(r0.val[0]), vreinterpretq_u8_u32(r0.val[1])));
+				}
+#endif
+				for (;x < *width;x++)
 				{
 					out[0] = (unsigned char) ((in[0] + in[4]) >> 1);
 					out[1] = (unsigned char) ((in[1] + in[5]) >> 1);
@@ -1605,7 +1634,13 @@ void Image_MipReduce32(const unsigned char *in, unsigned char *out, int *width, 
 			*height >>= 1;
 			for (y = 0;y < *height;y++, inrow += nextrow * 2)
 			{
-				for (in = inrow, x = 0;x < *width;x++)
+				in = inrow;
+				x = 0;
+#ifdef IMAGE_USE_NEON
+				for (; x + 4 <= *width; x += 4, in += 16, out += 16)
+					vst1q_u8(out, vhaddq_u8(vld1q_u8(in), vld1q_u8(in + nextrow)));
+#endif
+				for (;x < *width;x++)
 				{
 					out[0] = (unsigned char) ((in[0] + in[nextrow  ]) >> 1);
 					out[1] = (unsigned char) ((in[1] + in[nextrow+1]) >> 1);
